@@ -4,13 +4,18 @@ mod privilege;
 mod proxy;
 mod tray;
 
+use std::fs;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    OnceLock,
+};
 use std::time::Duration;
 
 use serde::Serialize;
-use tauri::{AppHandle, Manager, RunEvent, WindowEvent};
+use tauri::{AppHandle, Manager, RunEvent, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_autostart::MacosLauncher;
 
 use crate::{
@@ -25,6 +30,62 @@ use crate::{
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+const PORTABLE_MARKER_FILE: &str = "portable.flag";
+
+fn detect_portable_data_dir_in(exe_dir: &Path) -> Option<PathBuf> {
+    if !exe_dir.join(PORTABLE_MARKER_FILE).is_file() && !exe_dir.join("data").is_dir() {
+        return None;
+    }
+    let data_dir = exe_dir.join("data");
+    fs::create_dir_all(&data_dir).ok()?;
+    let probe = data_dir.join(".laynet-write-probe");
+    fs::write(&probe, b"ok").ok()?;
+    let _ = fs::remove_file(&probe);
+    Some(data_dir)
+}
+
+/// 若可执行文件同目录存在 `portable.flag` 或 `data/` 且可写，则启用绿色便携数据目录
+pub fn portable_data_dir() -> Option<PathBuf> {
+    static PORTABLE_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    PORTABLE_DIR
+        .get_or_init(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(detect_portable_data_dir_in))
+                .flatten()
+        })
+        .clone()
+}
+
+/// 统一解析应用数据目录（便携模式优先 `./data`，否则回退系统 AppData\Local）
+pub fn resolve_app_data_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    if let Some(dir) = portable_data_dir() {
+        return Ok(dir);
+    }
+    app.path()
+        .app_local_data_dir()
+        .map_err(|e| format!("无法获取应用本地数据目录: {}", e))
+}
+
+/// 创建主窗口，并在便携模式下绑定独立的 WebView2 数据目录
+pub fn build_main_window(app: &AppHandle, visible: bool) -> tauri::Result<()> {
+    let Some(win_cfg) = app.config().app.windows.first() else {
+        return Ok(());
+    };
+    let mut builder = WebviewWindowBuilder::from_config(app, win_cfg)?.visible(visible);
+    if let Some(dir) = portable_data_dir() {
+        let webview_dir = dir.join("webview");
+        let _ = fs::create_dir_all(&webview_dir);
+        builder = builder.data_directory(webview_dir);
+    }
+    let win = builder.build()?;
+    if visible {
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+    Ok(())
+}
 
 pub struct LaunchFlags {
     pub silent: AtomicBool,
@@ -284,10 +345,7 @@ async fn launch_localized_browser(
     lang: String,
     url: Option<String>,
 ) -> Result<String, String> {
-    let profile_root = app
-        .path()
-        .app_local_data_dir()
-        .map_err(|e| format!("无法获取应用数据目录: {}", e))?;
+    let profile_root = resolve_app_data_dir(&app)?;
     let proxy_port = if core.is_running() { Some(7890) } else { None };
     tauri::async_runtime::spawn_blocking(move || {
         env_fix::launch_localized_browser(&profile_root, &lang, proxy_port, url.as_deref())
@@ -337,12 +395,7 @@ pub fn run() {
             install_panic_guard(handle.state::<CoreManager>().inner().clone());
             CoreManager::cold_start_cleanup(handle);
             init_tray(handle)?;
-
-            if is_silent {
-                if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.hide();
-                }
-            }
+            build_main_window(handle, !is_silent)?;
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -390,4 +443,53 @@ pub fn run() {
         }
         _ => {}
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "laynet-portable-test-{}-{}-{}",
+            label,
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn portable_dir_disabled_without_marker_or_data() {
+        let dir = make_temp_dir("disabled");
+        assert_eq!(detect_portable_data_dir_in(&dir), None);
+        assert!(!dir.join("data").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn portable_dir_enabled_with_flag_creates_data() {
+        let dir = make_temp_dir("flag");
+        fs::write(dir.join(PORTABLE_MARKER_FILE), b"portable\n").unwrap();
+        let expected = dir.join("data");
+        assert_eq!(detect_portable_data_dir_in(&dir), Some(expected.clone()));
+        assert!(expected.is_dir());
+        assert!(!expected.join(".laynet-write-probe").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn portable_dir_enabled_when_data_dir_exists_without_flag() {
+        let dir = make_temp_dir("datadir");
+        let expected = dir.join("data");
+        fs::create_dir_all(&expected).unwrap();
+        assert_eq!(detect_portable_data_dir_in(&dir), Some(expected));
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

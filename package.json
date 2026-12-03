@@ -8,7 +8,8 @@
     "build": "tsc && vite build",
     "preview": "vite preview",
     "test": "node --import ./scripts/ts-loader.mjs --test src/__tests__/*.test.ts",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "build:portable": "powershell -ExecutionPolicy Bypass -File scripts/package-portable.ps1"
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.3.5",
@@ -21,6 +22,7 @@
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
     "tailwindcss": "^4.3.5",
+    "yaml": "2.8.2",
     "zustand": "^5.1.0"
   },
   "devDependencies": {

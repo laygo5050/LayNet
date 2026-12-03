@@ -36,6 +36,7 @@ import {
 import {
   ensureUniqueTags,
   formatCertPinSkipSummary,
+  formatSkipSummary,
   getNodeDisplayMap,
   makeNodeId,
   makeStableOutboundTag,
@@ -1229,10 +1230,8 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
 
       const afterIds = new Set(get().nodes.map((node) => node.id));
       const removedCount = beforeIds.filter((id) => !afterIds.has(id)).length;
-      const pinSkipped = results.reduce(
-        (sum, result) => sum + result.skipped.length,
-        0,
-      );
+      const skippedLinks = results.flatMap((result) => result.skipped);
+      const pinSkipped = skippedLinks.length;
       const pinDropped = pinSkipped > 0 && removedCount > 0;
       const stayedDisconnected = get().nodes.length === 0;
       const fellBack =
@@ -1245,7 +1244,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
           : fellBack
             ? "fallback-auto"
             : undefined;
-        get().pushToast("error", formatCertPinSkipSummary(pinSkipped, effect));
+        get().pushToast("error", formatSkipSummary(skippedLinks, effect));
       }
 
       const configChanged =
@@ -2100,10 +2099,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
         const batch = parseShareBatch(text);
         if (batch.nodes.length === 0) {
           if (batch.skipped.length > 0) {
-            get().pushToast(
-              "error",
-              formatCertPinSkipSummary(batch.skipped.length),
-            );
+            get().pushToast("error", formatSkipSummary(batch.skipped));
             return -2;
           }
           return 0;
@@ -2119,10 +2115,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
           }
         }
         if (batch.skipped.length > 0) {
-          get().pushToast(
-            "error",
-            formatCertPinSkipSummary(batch.skipped.length),
-          );
+          get().pushToast("error", formatSkipSummary(batch.skipped));
         }
         return fresh.length > 0 ? fresh.length : batch.nodes.length;
       },
@@ -2131,7 +2124,10 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
         try {
           const text = await resolveDeps.readClipboardText();
           if (!text || !text.trim()) {
-            get().pushToast("info", "剪贴板为空，请先复制分享链接或 Base64 订阅内容");
+            get().pushToast(
+              "info",
+              "剪贴板为空，请先复制分享链接、Base64 或 Clash 订阅",
+            );
             return;
           }
           const trimmed = text.trim();
@@ -2152,7 +2148,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
           if (count === 0) {
             get().pushToast(
               "error",
-              "未识别到有效节点（支持 vless / hy2 / hysteria2 / ss / trojan 及 Base64）",
+              "未识别到有效节点（支持 vless / hy2 / hysteria2 / ss / trojan、Base64 及 Clash YAML）",
             );
           } else if (count > 0) {
             get().pushToast("success", `成功导入 ${count} 个节点`);
@@ -2329,7 +2325,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
             get().pushToast(
               "error",
               batch.skipped.length > 0
-                ? formatCertPinSkipSummary(batch.skipped.length)
+                ? formatSkipSummary(batch.skipped)
                 : "订阅拉取成功，但未解析出任何受支持的节点",
             );
             return;
@@ -2354,7 +2350,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
           }
           const skipNote =
             batch.skipped.length > 0
-              ? `。${formatCertPinSkipSummary(batch.skipped.length)}`
+              ? `。${formatSkipSummary(batch.skipped)}`
               : "";
           get().pushToast(
             "success",

@@ -1090,10 +1090,7 @@ impl CoreManager {
 
     /// 准备运行时工作目录，并确保 `wintun.dll` 部署到运行目录及可执行文件同目录
     pub fn prepare_runtime_dir(app: &AppHandle) -> Result<PathBuf, String> {
-        let base_dir = app
-            .path()
-            .app_local_data_dir()
-            .map_err(|e| format!("无法获取应用本地数据目录: {}", e))?;
+        let base_dir = crate::resolve_app_data_dir(app)?;
         let runtime_dir = base_dir.join("runtime");
         fs::create_dir_all(&runtime_dir)
             .map_err(|e| format!("创建运行时目录失败 ({:?}): {}", runtime_dir, e))?;

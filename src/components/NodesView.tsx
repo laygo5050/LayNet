@@ -175,7 +175,7 @@ export function NodesView() {
       setManualText("");
       setShowManualModal(false);
     } else if (count === 0) {
-      pushToast("error", "未识别到有效节点");
+      pushToast("error", "未识别到有效节点（支持分享链接、Base64 和 Clash YAML）");
     } else if (count === -1) {
       setShowManualModal(false);
     }
@@ -617,7 +617,7 @@ export function NodesView() {
               rows={6}
               spellCheck={false}
               placeholder={
-                "vless://...\nhy2://...\nss://...\ntrojan://...\n或 Base64 订阅文本"
+                "vless://...\nhy2://...\nss://...\ntrojan://...\n或 Base64 / Clash YAML 订阅"
               }
               className="mt-3 w-full rounded-[20px] bg-[#F4F5F8] p-3 font-mono text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500/40 dark:bg-white/[0.05] dark:text-slate-200"
             />

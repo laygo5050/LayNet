@@ -1,3 +1,4 @@
+import { tryParseClashSubscription } from "./clashSubscription";
 import type {
   NodeTransportConfig,
   ProxyNode,
@@ -76,6 +77,22 @@ export function normalizeMportToSingBox(mportRaw: string): string[] {
     }
   }
   return result;
+}
+
+/** Clash `hop-interval` 或分享链接 `hop`。纯数字按秒，结果是 sing-box duration。 */
+export function normalizeHopInterval(value: unknown): string | undefined {
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+    return `${Math.round(value)}s`;
+  }
+  if (typeof value !== "string") return undefined;
+  const compact = value.trim().replace(/\s+/g, "");
+  if (!compact) return undefined;
+  if (/^\d+(\.\d+)?$/.test(compact)) {
+    const seconds = Number(compact);
+    return seconds > 0 ? `${compact}s` : undefined;
+  }
+  if (/^\d+(\.\d+)?(ms|s|m|h)$/.test(compact)) return compact;
+  return undefined;
 }
 
 interface ParsedTransportResult {
@@ -380,6 +397,33 @@ export function formatCertPinSkipSummary(
   return base;
 }
 
+/**
+ * 导入时的跳过说明。全部是整证指纹时沿用原来的文案（含回退/保持断开）；
+ * 其他原因按实际跳过内容汇总，避免把不支持的协议说成证书指纹问题。
+ */
+export function formatSkipSummary(
+  skipped: SkippedShareLink[],
+  effect?: CertPinSkipEffect,
+): string {
+  if (skipped.length === 0) return "";
+  if (skipped.every((item) => item.reason === HYSTERIA2_CERT_PIN_SKIP_REASON)) {
+    return formatCertPinSkipSummary(skipped.length, effect);
+  }
+
+  const counts = new Map<string, number>();
+  for (const item of skipped) {
+    counts.set(item.reason, (counts.get(item.reason) ?? 0) + 1);
+  }
+  if (counts.size === 1 && skipped.length === 1) {
+    return skipped[0]!.reason;
+  }
+  const parts = [...counts.entries()].map(([reason, count]) => {
+    const text = reason.replace(/，已跳过$/, "");
+    return count === 1 ? text : `${text} ×${count}`;
+  });
+  return `已跳过 ${skipped.length} 个节点：${parts.join("；")}`;
+}
+
 /** 分享链接是否要求当前内核无法兑现的整证指纹。只认 Hysteria2 查询参数 `pinSHA256`。 */
 export function shareUriRequiresUnsupportedCertPin(
   uri: string | null | undefined,
@@ -448,6 +492,9 @@ function parseHysteria2Uri(uri: string): ProxyNode | null {
   const downRaw = Number(params.get("downmbps") || params.get("down") || "");
   const upMbps = Number.isFinite(upRaw) && upRaw > 0 ? upRaw : undefined;
   const downMbps = Number.isFinite(downRaw) && downRaw > 0 ? downRaw : undefined;
+  const hopInterval = normalizeHopInterval(
+    params.get("hop") || params.get("hop-interval") || "",
+  );
 
   const name = remark || `HY2 ${host}:${port}`;
   const id = makeNodeId();
@@ -462,6 +509,7 @@ function parseHysteria2Uri(uri: string): ProxyNode | null {
     hysteria2: {
       password,
       serverPorts: serverPorts && serverPorts.length > 0 ? serverPorts : undefined,
+      ...(hopInterval ? { hopInterval } : {}),
       sni,
       insecure: insecure || undefined,
       alpn,
@@ -620,8 +668,15 @@ export interface ParsedShareBatch {
   skipped: SkippedShareLink[];
 }
 
+function finishParsedBatch(batch: ParsedShareBatch): ParsedShareBatch {
+  return {
+    nodes: ensureUniqueTags(batch.nodes),
+    skipped: batch.skipped,
+  };
+}
+
 /**
- * 批量解析分享链接或订阅文本，分别返回可用节点与跳过原因。
+ * 批量解析分享链接、Base64 订阅或 Clash YAML（`proxies` 列表）。
  * 要求整证指纹的 Hysteria2 节点不会进入可用列表，同批其余节点继续可用。
  */
 export function parseShareBatch(
@@ -631,18 +686,22 @@ export function parseShareBatch(
   const trimmed = rawText.trim();
   if (!trimmed) return { nodes: [], skipped: [] };
 
+  const directClash = tryParseClashSubscription(trimmed, subscriptionId);
+  if (directClash) return finishParsedBatch(directClash);
+
   let candidateText = trimmed;
   const hasDirectScheme = SUPPORTED_SCHEMES.some((s) =>
     trimmed.toLowerCase().includes(s),
   );
 
   if (!hasDirectScheme) {
-    const decoded = decodeBase64Utf8(trimmed);
-    if (
-      decoded &&
-      SUPPORTED_SCHEMES.some((s) => decoded.toLowerCase().includes(s))
-    ) {
-      candidateText = decoded;
+    const decoded = decodeBase64Utf8(trimmed)?.trim();
+    if (decoded && decoded !== trimmed) {
+      const decodedClash = tryParseClashSubscription(decoded, subscriptionId);
+      if (decodedClash) return finishParsedBatch(decodedClash);
+      if (SUPPORTED_SCHEMES.some((s) => decoded.toLowerCase().includes(s))) {
+        candidateText = decoded;
+      }
     }
   }
 
@@ -671,7 +730,7 @@ export function parseShareBatch(
 }
 
 /**
- * 批量智能解析剪贴板或订阅文本（自动识别多行分享链接与 Base64 订阅体）
+ * 批量智能解析剪贴板或订阅文本（分享链接、Base64、Clash YAML）
  */
 export function parseBatchSubscriptionContent(
   rawText: string,

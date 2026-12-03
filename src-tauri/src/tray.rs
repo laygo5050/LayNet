@@ -8,7 +8,7 @@ use tauri::{
     image::Image,
     menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Emitter, Manager, WebviewWindowBuilder,
+    AppHandle, Emitter, Manager,
 };
 use tauri_plugin_clipboard_manager::ClipboardExt;
 
@@ -246,14 +246,7 @@ pub fn show_main_window(app: &AppHandle) {
         return;
     }
 
-    if let Some(win_cfg) = app.config().app.windows.first() {
-        if let Ok(builder) = WebviewWindowBuilder::from_config(app, win_cfg) {
-            if let Ok(win) = builder.build() {
-                let _ = win.show();
-                let _ = win.set_focus();
-            }
-        }
-    }
+    let _ = crate::build_main_window(app, true);
 }
 
 /// 处理托盘右键菜单动作（窗口存在时通知前端；WebView2 已销毁时直接在 Rust 层零唤醒原地执行）
