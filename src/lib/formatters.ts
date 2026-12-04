@@ -20,6 +20,36 @@ export function extractProcessName(processPath?: string, process?: string): stri
   return parts[parts.length - 1] || processPath;
 }
 
+export function formatSubscriptionQuota(input: {
+  upload?: number;
+  download?: number;
+  total?: number;
+  expire?: number;
+}): string | null {
+  const hasTraffic =
+    input.upload !== undefined ||
+    input.download !== undefined ||
+    input.total !== undefined;
+  const parts: string[] = [];
+  if (hasTraffic) {
+    const used = (input.upload ?? 0) + (input.download ?? 0);
+    parts.push(
+      input.total !== undefined
+        ? `${formatBytes(used)} / ${formatBytes(input.total)}`
+        : formatBytes(used),
+    );
+  }
+  if (input.expire && input.expire > 0) {
+    const date = new Date(input.expire * 1000);
+    if (!Number.isNaN(date.getTime())) {
+      const month = String(date.getMonth() + 1).padStart(2, "0");
+      const day = String(date.getDate()).padStart(2, "0");
+      parts.push(`${date.getFullYear()}-${month}-${day} 到期`);
+    }
+  }
+  return parts.length > 0 ? parts.join(" · ") : null;
+}
+
 export function formatRelativeTime(ts: number): string {
   if (!ts) return "从未更新";
   const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));

@@ -2,12 +2,17 @@ import { create, type StateCreator, type StoreApi, type UseBoundStore } from "zu
 import { type StateStorage } from "zustand/middleware";
 import {
   ClashTelemetrySession,
+  ClashUnauthorizedError,
+  clashApiAllowedOrigins,
   closeAllClashConnections,
   fetchConnectionsSnapshot,
   fetchCurrentRoutingMode,
+  generateClashApiSecret,
+  isValidClashApiSecret,
   measureNodeHttp204Delay,
   patchClashRoutingMode,
   queryAutoWinnerNode,
+  setClashApiSecret,
   switchClashOutbound,
 } from "../lib/clashApi";
 import {
@@ -33,6 +38,11 @@ import {
   syncTrayState,
   writeClipboardText,
 } from "../lib/tauriBridge";
+import {
+  normalizeSubscriptionFetch,
+  parseSubscriptionUserinfo,
+  type SubscriptionFetchResult,
+} from "../lib/subscriptionInfo";
 import {
   ensureUniqueTags,
   formatCertPinSkipSummary,
@@ -72,7 +82,7 @@ import {
 } from "./useTelemetryStore";
 
 export const PERSIST_STORAGE_KEY = "laynet-storage-v1";
-export const PERSIST_SCHEMA_VERSION = 2;
+export const PERSIST_SCHEMA_VERSION = 3;
 
 export interface PersistedAppState {
   nodes: ProxyNode[];
@@ -86,6 +96,7 @@ export interface PersistedAppState {
   forceDirectText: string;
   aiSuiteProxyEnabled: boolean;
   dnsLeakProtection: boolean;
+  fakeIpEnabled: boolean;
   theme: ThemeMode;
   terminalShell: "powershell" | "cmd";
   /** 未声明带宽的 HY2 节点使用的默认下行 Mbps；0 = BBR */
@@ -98,6 +109,10 @@ export interface PersistedAppState {
   selectionMigrated: boolean;
   certPinNotice: string | null;
   systemEnvBackup: SystemEnvBackup | null;
+  /** 安装级 Clash API secret，64 位小写十六进制。明文存在本地，只挡住其他来源和本机其他用户。 */
+  clashApiSecret: string;
+  /** 静默启动时看不到 Toast，留到下次打开窗口再提示。 */
+  deferredNotice: string | null;
 }
 
 const PERSISTED_KEYS: (keyof PersistedAppState)[] = [
@@ -112,6 +127,7 @@ const PERSISTED_KEYS: (keyof PersistedAppState)[] = [
   "forceDirectText",
   "aiSuiteProxyEnabled",
   "dnsLeakProtection",
+  "fakeIpEnabled",
   "theme",
   "terminalShell",
   "brutalDownMbps",
@@ -122,6 +138,8 @@ const PERSISTED_KEYS: (keyof PersistedAppState)[] = [
   "selectionMigrated",
   "certPinNotice",
   "systemEnvBackup",
+  "clashApiSecret",
+  "deferredNotice",
 ];
 
 interface EffectiveRuntimeSnapshot {
@@ -136,6 +154,7 @@ interface EffectiveRuntimeSnapshot {
   forceDirectText: string;
   aiSuiteProxyEnabled: boolean;
   dnsLeakProtection: boolean;
+  fakeIpEnabled: boolean;
   brutalDownMbps: number;
   brutalUpMbps: number;
 }
@@ -191,7 +210,9 @@ export interface AppStoreDependencies {
     activeNode?: string;
     terminalShell?: "powershell" | "cmd";
   }) => Promise<void>;
-  fetchSubscriptionText?: (url: string) => Promise<string>;
+  fetchSubscriptionText?: (
+    url: string,
+  ) => Promise<string | SubscriptionFetchResult>;
   readClipboardText?: () => Promise<string>;
   writeClipboardText?: (text: string) => Promise<void>;
   subscribeTauriEvent?: <T>(
@@ -294,6 +315,8 @@ export interface AppState extends PersistedAppState {
   /** 设置未声明带宽的 HY2 节点的默认带宽；任一为 0 即走 BBR */
   setBrutalBandwidth: (downMbps: number, upMbps: number) => Promise<void>;
   setDnsLeakProtection: (val: boolean) => Promise<void>;
+  setFakeIpEnabled: (val: boolean) => Promise<void>;
+  refreshStaleSubscriptions: () => Promise<void>;
   setSystemEnvBackup: (backup: SystemEnvBackup | null) => void;
   setAutoRestoreConnect: (val: boolean) => void;
   setAutoRefreshSubs: (val: boolean) => void;
@@ -443,6 +466,9 @@ export function migratePersistedState(
   if (typeof raw.dnsLeakProtection === "boolean") {
     migrated.dnsLeakProtection = raw.dnsLeakProtection;
   }
+  if (typeof raw.fakeIpEnabled === "boolean") {
+    migrated.fakeIpEnabled = raw.fakeIpEnabled;
+  }
   if (raw.theme === "system" || raw.theme === "light" || raw.theme === "dark") {
     migrated.theme = raw.theme;
   }
@@ -516,6 +542,18 @@ export function migratePersistedState(
     migrated.certPinNotice = savedNotice;
   }
 
+  const savedSecret =
+    typeof raw.clashApiSecret === "string" ? raw.clashApiSecret : "";
+  migrated.clashApiSecret = isValidClashApiSecret(savedSecret)
+    ? savedSecret
+    : generateClashApiSecret();
+
+  if (typeof raw.deferredNotice === "string" && raw.deferredNotice.trim()) {
+    migrated.deferredNotice = raw.deferredNotice;
+  } else if (raw.deferredNotice === null) {
+    migrated.deferredNotice = null;
+  }
+
   return { ...migrated, certPinPurged };
 }
 
@@ -532,6 +570,7 @@ export function extractPersistedAppState(state: AppState): PersistedAppState {
     forceDirectText: state.forceDirectText,
     aiSuiteProxyEnabled: state.aiSuiteProxyEnabled,
     dnsLeakProtection: state.dnsLeakProtection,
+    fakeIpEnabled: state.fakeIpEnabled,
     theme: state.theme,
     terminalShell: state.terminalShell,
     brutalDownMbps: state.brutalDownMbps,
@@ -542,6 +581,8 @@ export function extractPersistedAppState(state: AppState): PersistedAppState {
     selectionMigrated: state.selectionMigrated,
     certPinNotice: state.certPinNotice,
     systemEnvBackup: state.systemEnvBackup,
+    clashApiSecret: state.clashApiSecret,
+    deferredNotice: state.deferredNotice,
   };
 }
 
@@ -586,6 +627,7 @@ function captureEffectiveSnapshot(state: AppState): EffectiveRuntimeSnapshot {
     forceDirectText: state.forceDirectText,
     aiSuiteProxyEnabled: state.aiSuiteProxyEnabled,
     dnsLeakProtection: state.dnsLeakProtection,
+    fakeIpEnabled: state.fakeIpEnabled,
     brutalDownMbps: state.brutalDownMbps,
     brutalUpMbps: state.brutalUpMbps,
   };
@@ -739,6 +781,7 @@ interface PreparedSubscriptionUpdate {
   error?: string;
   parsedNodes: ProxyNode[];
   skipped: SkippedShareLink[];
+  subscriptionUserinfo: string | null;
 }
 
 /**
@@ -840,6 +883,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
 
   let telemetrySession: TelemetrySessionLike | null = null;
   let autoWinnerTimer: ReturnType<typeof setInterval> | null = null;
+  let staleTimer: ReturnType<typeof setInterval> | null = null;
   let initializedOnce = false;
   let lifecycleEpoch = 0;
   let refreshChain: Promise<unknown> = Promise.resolve();
@@ -995,6 +1039,12 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
         : "auto";
       const brutalDown = state.brutalDownMbps ?? 0;
       const brutalUp = state.brutalUpMbps ?? legacyBrutalUpFor(brutalDown);
+      let clashApiSecret = state.clashApiSecret;
+      if (!isValidClashApiSecret(clashApiSecret)) {
+        clashApiSecret = generateClashApiSecret();
+        set({ clashApiSecret });
+      }
+      setClashApiSecret(clashApiSecret);
       const configObj = buildSingBoxConfig({
         nodes: normalizedNodes,
         selectedOutbound: validSelection,
@@ -1004,8 +1054,11 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
         forceDirectText: state.forceDirectText,
         aiSuiteProxyEnabled: state.aiSuiteProxyEnabled,
         dnsLeakProtection: state.dnsLeakProtection,
+        fakeIpEnabled: state.fakeIpEnabled,
         brutalDownMbps: brutalDown,
         brutalUpMbps: brutalUp,
+        clashApiSecret,
+        clashApiAllowedOrigins: clashApiAllowedOrigins(),
       });
       const displayMap = getNodeDisplayMap(normalizedNodes);
       const activeNodeDisplay =
@@ -1037,6 +1090,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
         sysProxyBeforeTun: snap.sysProxyBeforeTun,
         tunMode: snap.tunMode,
         dnsLeakProtection: snap.dnsLeakProtection,
+        fakeIpEnabled: snap.fakeIpEnabled,
         brutalDownMbps: snap.brutalDownMbps,
         brutalUpMbps: snap.brutalUpMbps,
         ...(includeRulesText
@@ -1098,46 +1152,32 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
     const pullSubscriptionUpdate = async (
       sub: SubscriptionItem,
     ): Promise<PreparedSubscriptionUpdate> => {
+      const blank = (
+        status: PreparedSubscriptionUpdate["status"],
+        extra: Partial<PreparedSubscriptionUpdate> = {},
+      ): PreparedSubscriptionUpdate => ({
+        id: sub.id,
+        name: sub.name,
+        status,
+        parsedNodes: [],
+        skipped: [],
+        subscriptionUserinfo: null,
+        ...extra,
+      });
       const stillThere = () =>
         get().subscriptions.some((item) => item.id === sub.id);
-      if (!stillThere()) {
-        return {
-          id: sub.id,
-          name: sub.name,
-          status: "dropped",
-          parsedNodes: [],
-          skipped: [],
-        };
-      }
+      if (!stillThere()) return blank("dropped");
       try {
-        const body = await resolveDeps.fetchSubscriptionText(sub.url);
+        const fetched = normalizeSubscriptionFetch(
+          await resolveDeps.fetchSubscriptionText(sub.url),
+        );
+        if (!stillThere()) return blank("dropped");
+        const batch = parseShareBatch(fetched.body, sub.id);
         if (!stillThere()) {
-          return {
-            id: sub.id,
-            name: sub.name,
-            status: "dropped",
-            parsedNodes: [],
-            skipped: [],
-          };
-        }
-        const batch = parseShareBatch(body, sub.id);
-        if (!stillThere()) {
-          return {
-            id: sub.id,
-            name: sub.name,
-            status: "dropped",
-            parsedNodes: [],
-            skipped: batch.skipped,
-          };
+          return blank("dropped", { skipped: batch.skipped });
         }
         if (batch.nodes.length === 0 && batch.skipped.length === 0) {
-          return {
-            id: sub.id,
-            name: sub.name,
-            status: "empty",
-            parsedNodes: [],
-            skipped: [],
-          };
+          return blank("empty");
         }
         return {
           id: sub.id,
@@ -1145,25 +1185,13 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
           status: "ready",
           parsedNodes: batch.nodes,
           skipped: batch.skipped,
+          subscriptionUserinfo: fetched.subscriptionUserinfo,
         };
       } catch (err) {
-        if (!stillThere()) {
-          return {
-            id: sub.id,
-            name: sub.name,
-            status: "dropped",
-            parsedNodes: [],
-            skipped: [],
-          };
-        }
-        return {
-          id: sub.id,
-          name: sub.name,
-          status: "failed",
+        if (!stillThere()) return blank("dropped");
+        return blank("failed", {
           error: err instanceof Error ? err.message : String(err),
-          parsedNodes: [],
-          skipped: [],
-        };
+        });
       }
     };
 
@@ -1220,7 +1248,18 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
       const nextSubscriptions = get().subscriptions.map((item) => {
         const update = updates.get(item.id);
         if (!update) return item;
-        return { ...item, updatedAt, nodeCount: update.length };
+        const info = parseSubscriptionUserinfo(
+          applicable.find((result) => result.id === item.id)?.subscriptionUserinfo,
+        );
+        return {
+          ...item,
+          updatedAt,
+          nodeCount: update.length,
+          upload: info?.upload,
+          download: info?.download,
+          total: info?.total,
+          expire: info?.expire,
+        };
       });
       set({
         nodes: merged,
@@ -1314,6 +1353,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
       forceDirectText: "",
       aiSuiteProxyEnabled: true,
       dnsLeakProtection: true,
+      fakeIpEnabled: false,
       theme: "system",
       terminalShell: "powershell",
       brutalDownMbps: 0,
@@ -1324,6 +1364,8 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
       selectionMigrated: true,
       certPinNotice: null,
       systemEnvBackup: null,
+      clashApiSecret: generateClashApiSecret(),
+      deferredNotice: null,
 
       activeTab: "dashboard",
       settingsSubTab: "connections",
@@ -1351,6 +1393,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
       setWindowVisible: (visible) => {
         set({ windowVisible: visible });
         syncTelemetryStreams();
+        if (visible) void get().refreshStaleSubscriptions();
       },
       setTheme: (theme) => set({ theme }),
       setTerminalShell: (terminalShell) => {
@@ -1420,6 +1463,23 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
             set({ certPinNotice: null });
           }
         }
+        const deferredNotice = get().deferredNotice;
+        if (deferredNotice) {
+          get().pushToast("info", deferredNotice);
+          if (!ctx.silent) {
+            set({ deferredNotice: null });
+          }
+        }
+        if (!staleTimer) {
+          staleTimer = setInterval(() => {
+            if (get().windowVisible) void get().refreshStaleSubscriptions();
+          }, 60 * 60 * 1000);
+        }
+        const coldFullRefresh =
+          ctx.isColdStart &&
+          get().autoRefreshSubs &&
+          get().subscriptions.length > 0;
+        if (!coldFullRefresh) void get().refreshStaleSubscriptions();
 
         set({
           isAdmin: ctx.isAdmin,
@@ -1500,13 +1560,25 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
 
         // 场景 0: 从托盘重新唤醒销毁后的 WebView2 窗口且内核仍在运行
         if (ctx.coreRunning) {
-          const [liveMode, snap, winner] = await Promise.all([
-            resolveDeps.fetchCurrentRoutingMode(),
+          const [modeResult, snap, winner] = await Promise.all([
+            resolveDeps.fetchCurrentRoutingMode().then(
+              (mode) => ({ mode, unauthorized: false }),
+              (err: unknown) => ({
+                mode: null as RoutingMode | null,
+                unauthorized: err instanceof ClashUnauthorizedError,
+              }),
+            ),
             resolveDeps.fetchConnectionsSnapshot(),
             resolveDeps.queryAutoWinnerNode(),
           ]);
           if (!attachingToCore) return;
+          if (modeResult.unauthorized) {
+            attachingToCore = false;
+            await get().connectCore();
+            return;
+          }
           attachingToCore = false;
+          const liveMode = modeResult.mode;
           const nextMode =
             liveMode ?? normalizeRoutingMode(ctx.routingMode, get().routingMode);
           const nextSysProxy = ctx.isColdStart
@@ -1595,7 +1667,15 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
           get().nodes.length > 0
         ) {
           if (get().tunMode && !ctx.isAdmin) {
-            set({ tunMode: false });
+            const restoreSys = get().sysProxyBeforeTun;
+            set({ tunMode: false, sysProxy: restoreSys });
+            const message = restoreSys
+              ? "未取得管理员权限，已改用系统代理"
+              : "未取得管理员权限，TUN 未开启";
+            get().pushToast("info", message);
+            if (ctx.silent) {
+              set({ deferredNotice: message });
+            }
           }
           await get().connectCore();
         }
@@ -2148,7 +2228,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
           if (count === 0) {
             get().pushToast(
               "error",
-              "未识别到有效节点（支持 vless / hy2 / hysteria2 / ss / trojan、Base64 及 Clash YAML）",
+              "未识别到有效节点（支持 vless / vmess / hy2 / hysteria2 / ss / trojan、Base64 及 Clash YAML）",
             );
           } else if (count > 0) {
             get().pushToast("success", `成功导入 ${count} 个节点`);
@@ -2319,8 +2399,11 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
           })();
 
         try {
-          const body = await resolveDeps.fetchSubscriptionText(cleanUrl);
-          const batch = parseShareBatch(body, subId);
+          const fetched = normalizeSubscriptionFetch(
+            await resolveDeps.fetchSubscriptionText(cleanUrl),
+          );
+          const batch = parseShareBatch(fetched.body, subId);
+          const info = parseSubscriptionUserinfo(fetched.subscriptionUserinfo);
           if (batch.nodes.length === 0) {
             get().pushToast(
               "error",
@@ -2337,6 +2420,10 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
             url: cleanUrl,
             updatedAt: Date.now(),
             nodeCount: batch.nodes.length,
+            upload: info?.upload,
+            download: info?.download,
+            total: info?.total,
+            expire: info?.expire,
           };
           set((s) => ({
             subscriptions: [...s.subscriptions, newSub],
@@ -2527,6 +2614,37 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
         }
       },
 
+      setFakeIpEnabled: async (val) => {
+        if (get().fakeIpEnabled === val) return;
+        set({ fakeIpEnabled: val });
+        if (get().connected && get().tunMode) {
+          const status = await get().reloadCoreConfig(true);
+          if (status === "applied") {
+            get().pushToast(
+              "success",
+              val
+                ? "FakeIP 已开启（仅 TUN 模式，海外域名免去等待解析）"
+                : "FakeIP 已关闭",
+            );
+          }
+          return;
+        }
+        get().pushToast(
+          "success",
+          val ? "FakeIP 已开启，TUN 连接时生效" : "FakeIP 已关闭",
+        );
+      },
+
+      refreshStaleSubscriptions: async () => {
+        const cutoff = Date.now() - 12 * 60 * 60 * 1000;
+        const staleIds = get()
+          .subscriptions.filter((sub) => !sub.updatedAt || sub.updatedAt <= cutoff)
+          .map((sub) => sub.id);
+        for (const id of staleIds) {
+          await get().refreshSubscription(id, true);
+        }
+      },
+
       setDnsLeakProtection: async (val) => {
         if (get().dnsLeakProtection === val) return;
         set({ dnsLeakProtection: val });
@@ -2576,6 +2694,10 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
   );
 
   const dispose = () => {
+    if (staleTimer) {
+      clearInterval(staleTimer);
+      staleTimer = null;
+    }
     stopTelemetryAndTimers();
     while (unlistenFns.length > 0) {
       const fn = unlistenFns.pop();

@@ -1,4 +1,4 @@
-export type ProxyProtocol = "vless" | "hysteria2" | "shadowsocks" | "trojan";
+export type ProxyProtocol = "vless" | "hysteria2" | "shadowsocks" | "trojan" | "vmess";
 
 export type RoutingMode = "rule" | "global" | "direct";
 
@@ -50,6 +50,19 @@ export interface ShadowsocksOptions {
   pluginOpts?: string;
 }
 
+export interface VmessOptions {
+  uuid: string;
+  /** sing-box `security`：auto / aes-128-gcm / chacha20-poly1305 / none / zero */
+  security: string;
+  alterId: number;
+  tlsEnabled: boolean;
+  serverName?: string;
+  insecure?: boolean;
+  alpn?: string[];
+  fingerprint?: string;
+  transport?: NodeTransportConfig;
+}
+
 export interface TrojanOptions {
   password: string;
   sni?: string;
@@ -74,6 +87,7 @@ export interface ProxyNode {
   hysteria2?: Hysteria2Options;
   shadowsocks?: ShadowsocksOptions;
   trojan?: TrojanOptions;
+  vmess?: VmessOptions;
 }
 
 export interface SubscriptionItem {
@@ -82,6 +96,12 @@ export interface SubscriptionItem {
   url: string;
   updatedAt: number;
   nodeCount: number;
+  /** 订阅响应头 `subscription-userinfo`，单位字节；缺失则不显示 */
+  upload?: number;
+  download?: number;
+  total?: number;
+  /** Unix 秒。0 或缺失表示没有到期时间。 */
+  expire?: number;
 }
 
 export interface TrafficStats {

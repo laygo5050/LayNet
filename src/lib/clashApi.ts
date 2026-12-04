@@ -8,6 +8,67 @@ const CLASH_HTTP_BASE = "http://127.0.0.1:9090";
 const CLASH_WS_BASE = "ws://127.0.0.1:9090";
 const GENERATE_204_URL = "https://www.gstatic.com/generate_204";
 
+/** 64 位小写十六进制。与配置里的 secret 使用同一份，避免每次生成配置都改变 JSON。 */
+const CLASH_SECRET_PATTERN = /^[0-9a-f]{64}$/;
+
+let clashSecret = "";
+
+export class ClashUnauthorizedError extends Error {
+  constructor() {
+    super("Clash API 未授权");
+    this.name = "ClashUnauthorizedError";
+  }
+}
+
+export function isValidClashApiSecret(value: string): boolean {
+  return CLASH_SECRET_PATTERN.test(value);
+}
+
+export function generateClashApiSecret(): string {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+/** 页面实际来源。打包后的 WebView 与开发服务器不同，调用方把结果写入 CORS 白名单。 */
+export function clashApiAllowedOrigins(): string[] {
+  if (typeof window !== "undefined" && window.location?.origin && window.location.origin !== "null") {
+    return [window.location.origin];
+  }
+  return ["http://tauri.localhost"];
+}
+
+export function setClashApiSecret(secret: string): void {
+  clashSecret = isValidClashApiSecret(secret) ? secret : "";
+}
+
+function authHeaders(extra?: HeadersInit): Headers {
+  const headers = new Headers(extra);
+  if (clashSecret) {
+    headers.set("Authorization", `Bearer ${clashSecret}`);
+  }
+  return headers;
+}
+
+function clashWsUrl(pathAndQuery: string): string {
+  const url = new URL(pathAndQuery, CLASH_WS_BASE);
+  if (clashSecret) {
+    url.searchParams.set("token", clashSecret);
+  }
+  return url.toString();
+}
+
+async function clashFetch(url: string, init?: RequestInit): Promise<Response> {
+  const res = await fetch(url, {
+    ...init,
+    headers: authHeaders(init?.headers),
+  });
+  if (res.status === 401) {
+    throw new ClashUnauthorizedError();
+  }
+  return res;
+}
+
 /**
  * 等待 laynet-core 的 Clash API (127.0.0.1:9090) 就绪
  */
@@ -17,7 +78,7 @@ export async function waitForClashApiReady(timeoutMs = 15000): Promise<boolean> 
     try {
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), 600);
-      const res = await fetch(`${CLASH_HTTP_BASE}/version`, {
+      const res = await clashFetch(`${CLASH_HTTP_BASE}/version`, {
         signal: ctrl.signal,
       });
       clearTimeout(timer);
@@ -37,7 +98,7 @@ export async function switchClashOutbound(
   targetTag: string,
   selectorGroup = "proxy",
 ): Promise<void> {
-  const res = await fetch(
+  const res = await clashFetch(
     `${CLASH_HTTP_BASE}/proxies/${encodeURIComponent(selectorGroup)}`,
     {
       method: "PUT",
@@ -54,7 +115,7 @@ export async function switchClashOutbound(
  * 无感热切换三档分流模式（Rule / Global / Direct），无需重启 laynet-core
  */
 export async function patchClashRoutingMode(mode: RoutingMode): Promise<void> {
-  const res = await fetch(`${CLASH_HTTP_BASE}/configs`, {
+  const res = await clashFetch(`${CLASH_HTTP_BASE}/configs`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ mode }),
@@ -69,7 +130,7 @@ export async function patchClashRoutingMode(mode: RoutingMode): Promise<void> {
  */
 export async function fetchCurrentRoutingMode(): Promise<RoutingMode | null> {
   try {
-    const res = await fetch(`${CLASH_HTTP_BASE}/configs`);
+    const res = await clashFetch(`${CLASH_HTTP_BASE}/configs`);
     if (!res.ok) return null;
     const data = (await res.json()) as { mode?: string };
     const m = (data.mode || "").toLowerCase();
@@ -77,7 +138,8 @@ export async function fetchCurrentRoutingMode(): Promise<RoutingMode | null> {
       return m;
     }
     return null;
-  } catch {
+  } catch (err) {
+    if (err instanceof ClashUnauthorizedError) throw err;
     return null;
   }
 }
@@ -91,7 +153,7 @@ export async function fetchConnectionsSnapshot(): Promise<{
   downloadTotal: number;
 } | null> {
   try {
-    const res = await fetch(`${CLASH_HTTP_BASE}/connections`);
+    const res = await clashFetch(`${CLASH_HTTP_BASE}/connections`);
     if (!res.ok) return null;
     const data = (await res.json()) as {
       connections?: ClashConnection[] | null;
@@ -119,12 +181,13 @@ async function singleHttp204Probe(
   try {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeout + 800);
-    const res = await fetch(url, { signal: ctrl.signal });
+    const res = await clashFetch(url, { signal: ctrl.signal });
     clearTimeout(timer);
     if (!res.ok) return -1;
     const data = (await res.json()) as { delay?: number };
     return typeof data.delay === "number" && data.delay > 0 ? data.delay : -1;
-  } catch {
+  } catch (err) {
+    if (err instanceof ClashUnauthorizedError) throw err;
     return -1;
   }
 }
@@ -146,7 +209,7 @@ export async function measureNodeHttp204Delay(
  */
 export async function queryAutoWinnerNode(): Promise<string | null> {
   try {
-    const res = await fetch(`${CLASH_HTTP_BASE}/proxies/auto`);
+    const res = await clashFetch(`${CLASH_HTTP_BASE}/proxies/auto`);
     if (!res.ok) return null;
     const data = (await res.json()) as { now?: string };
     return data.now || null;
@@ -160,7 +223,7 @@ export async function queryAutoWinnerNode(): Promise<string | null> {
  */
 export async function closeAllClashConnections(): Promise<void> {
   try {
-    await fetch(`${CLASH_HTTP_BASE}/connections`, { method: "DELETE" });
+    await clashFetch(`${CLASH_HTTP_BASE}/connections`, { method: "DELETE" });
   } catch {
     // 忽略关闭异常
   }
@@ -267,7 +330,7 @@ export class ClashTelemetrySession {
     if (!this.trafficEnabled) return;
     this.safeClose(this.trafficWs);
     try {
-      const ws = new WebSocket(`${CLASH_WS_BASE}/traffic`);
+      const ws = new WebSocket(clashWsUrl("/traffic"));
       this.trafficWs = ws;
       ws.onmessage = (ev) => {
         try {
@@ -295,7 +358,7 @@ export class ClashTelemetrySession {
     if (!this.connEnabled) return;
     this.safeClose(this.connWs);
     try {
-      const ws = new WebSocket(`${CLASH_WS_BASE}/connections`);
+      const ws = new WebSocket(clashWsUrl("/connections"));
       this.connWs = ws;
       ws.onmessage = (ev) => {
         try {
@@ -328,7 +391,7 @@ export class ClashTelemetrySession {
     if (!this.logEnabled) return;
     this.safeClose(this.logWs);
     try {
-      const ws = new WebSocket(`${CLASH_WS_BASE}/logs?level=info`);
+      const ws = new WebSocket(clashWsUrl("/logs?level=info"));
       this.logWs = ws;
       ws.onmessage = (ev) => {
         try {

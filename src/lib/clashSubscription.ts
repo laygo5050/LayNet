@@ -10,7 +10,15 @@ import {
   type SkippedShareLink,
 } from "./uriParser";
 
-const SHARE_SCHEME = /(?:vless|hy2|hysteria2|ss|trojan):\/\//i;
+const SHARE_SCHEME = /(?:vless|hy2|hysteria2|ss|trojan|vmess):\/\//i;
+
+const VMESS_SECURITY = new Set([
+  "auto",
+  "aes-128-gcm",
+  "chacha20-poly1305",
+  "none",
+  "zero",
+]);
 
 const UTLS_NAMES = new Set([
   "chrome",
@@ -134,7 +142,86 @@ function convertProxy(
     return convertShadowsocks(proxy, label, subscriptionId);
   }
   if (type === "trojan") return convertTrojan(proxy, label, subscriptionId);
+  if (type === "vmess") return convertVmess(proxy, label, subscriptionId);
   return skip(label, `不支持的 Clash 节点类型 ${type || "未知"}，已跳过`);
+}
+
+function convertVmess(
+  proxy: Record<string, unknown>,
+  label: string,
+  subscriptionId?: string,
+): Converted {
+  const endpoint = readEndpoint(proxy);
+  if (!endpoint) return skip(label, `节点「${label}」缺少服务器或端口，已跳过`);
+  const uuid = scalarString(field(proxy, "uuid", "id"));
+  if (!uuid) return skip(label, `节点「${label}」缺少 UUID，已跳过`);
+  const security = (scalarString(field(proxy, "cipher", "security")) || "auto").toLowerCase();
+  if (!VMESS_SECURITY.has(security)) {
+    return skip(label, `节点「${label}」使用了不支持的 VMess 加密 ${security}，已跳过`);
+  }
+  const alterRaw = field(proxy, "alterId", "alter-id", "aid");
+  const alterId = alterRaw === undefined ? 0 : parseAlterId(alterRaw);
+  if (alterId === undefined) {
+    return skip(label, `节点「${label}」的 alterId 无效，已跳过`);
+  }
+  const client = readClientFingerprint(proxy);
+  if (client.certPin) {
+    return skip(label, `节点「${label}」要求证书指纹，当前内核无法校验，已跳过`);
+  }
+  const insecure = bool(field(proxy, "skip-cert-verify", "insecure"));
+  if (requiresCustomCa(proxy, insecure)) {
+    return skip(label, `节点「${label}」要求自定义 CA，已跳过`);
+  }
+  const transportResult = parseClashTransport(proxy);
+  if (transportResult.unsupported) {
+    return skip(
+      label,
+      `节点「${label}」使用了不支持的传输层 ${transportResult.unsupported}，已跳过`,
+    );
+  }
+  const tlsEnabled = bool(field(proxy, "tls"));
+  const serverName =
+    scalarString(field(proxy, "servername", "server-name", "sni")) ||
+    (tlsEnabled ? endpoint.server : "");
+  const alpn = stringList(field(proxy, "alpn"));
+  const name = scalarString(proxy.name) || `VMess ${endpoint.server}:${endpoint.port}`;
+  const payload: Record<string, unknown> = {
+    v: "2",
+    ps: name,
+    add: endpoint.server,
+    port: endpoint.port,
+    id: uuid,
+    aid: alterId,
+    scy: security,
+    net: transportResult.transport?.type ?? "tcp",
+    type: "none",
+    host: transportResult.transport?.host ?? serverName,
+    path:
+      transportResult.transport?.type === "grpc"
+        ? transportResult.transport.serviceName ?? ""
+        : transportResult.transport?.path ?? "",
+    tls: tlsEnabled ? "tls" : "",
+    sni: serverName,
+    fp: client.fingerprint ?? "",
+    alpn: alpn.join(","),
+  };
+  if (insecure) payload.allowInsecure = "1";
+  const rawUri = `vmess://${encodeBase64Utf8(JSON.stringify(payload))}`;
+  return ok(
+    createNode("vmess", name, endpoint, rawUri, subscriptionId, {
+      vmess: {
+        uuid,
+        security,
+        alterId,
+        tlsEnabled,
+        ...(serverName ? { serverName } : {}),
+        ...(insecure ? { insecure: true } : {}),
+        ...(alpn.length > 0 ? { alpn } : {}),
+        ...(client.fingerprint ? { fingerprint: client.fingerprint } : {}),
+        ...(transportResult.transport ? { transport: transportResult.transport } : {}),
+      },
+    }),
+  );
 }
 
 function convertHysteria2(
@@ -829,6 +916,13 @@ function positiveInt(value: unknown): number | undefined {
   const numeric = typeof value === "number" ? value : Number(scalarString(value));
   if (!Number.isFinite(numeric) || numeric <= 0) return undefined;
   return Math.round(numeric);
+}
+
+function parseAlterId(value: unknown): number | undefined {
+  if (value === undefined || value === null || value === "") return undefined;
+  const numeric = typeof value === "number" ? value : Number(scalarString(value));
+  if (!Number.isInteger(numeric) || numeric < 0 || numeric > 65535) return undefined;
+  return numeric;
 }
 
 function parsePort(value: unknown): number | undefined {

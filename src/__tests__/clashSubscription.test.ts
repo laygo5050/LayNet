@@ -145,6 +145,7 @@ proxies:
     server: 2.2.2.2
     port: 443
     uuid: x
+    network: kcp
   - name: pinned
     type: hysteria2
     server: 3.3.3.3

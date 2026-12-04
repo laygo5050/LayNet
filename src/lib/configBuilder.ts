@@ -164,8 +164,14 @@ export interface BuildSingBoxConfigInput {
   dnsLeakProtection?: boolean;
   brutalDownMbps?: number;
   brutalUpMbps?: number;
+  /** 仅 TUN 打开时生效。立刻返回占位地址，由节点解析真实 IP。 */
+  fakeIpEnabled?: boolean;
   mixedPort?: number;
   clashApiPort?: number;
+  /** 稳定的 Clash API secret。空字符串表示不写入，仅供不含真实接口的样例配置使用。 */
+  clashApiSecret?: string;
+  /** 只放行这些来源。回环上的控制器还要允许私网预检，否则 WebView 访问 127.0.0.1 会被浏览器拦住。 */
+  clashApiAllowedOrigins?: string[];
 }
 
 function isValidIpv4(ip: string): boolean {
@@ -653,6 +659,38 @@ export function nodeToSingBoxOutbound(
     return out;
   }
 
+  if (node.protocol === "vmess" && node.vmess) {
+    const v = node.vmess;
+    const out: Record<string, unknown> = {
+      type: "vmess",
+      tag: node.tag,
+      server: node.server,
+      server_port: node.serverPort,
+      uuid: v.uuid,
+      security: v.security,
+      alter_id: v.alterId,
+      udp_fragment: true,
+    };
+    if (v.alterId === 0) {
+      out.packet_encoding = "xudp";
+    }
+    if (v.tlsEnabled) {
+      const tls: Record<string, unknown> = {
+        enabled: true,
+        server_name: v.serverName || node.server,
+      };
+      if (v.insecure) tls.insecure = true;
+      if (v.alpn && v.alpn.length > 0) tls.alpn = v.alpn;
+      if (v.fingerprint) {
+        tls.utls = { enabled: true, fingerprint: v.fingerprint };
+      }
+      out.tls = tls;
+    }
+    const transport = buildSingBoxTransport(v.transport);
+    if (transport) out.transport = transport;
+    return out;
+  }
+
   if (node.protocol === "trojan" && node.trojan) {
     const t = node.trojan;
     const out: Record<string, unknown> = {
@@ -824,6 +862,7 @@ export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<strin
   const forceDirect = parseCustomRuleLines(input.forceDirectText);
   const aiSuiteProxyEnabled = input.aiSuiteProxyEnabled ?? true;
   const dnsLeakProtection = input.dnsLeakProtection ?? true;
+  const fakeIp = Boolean(input.tunMode && input.fakeIpEnabled);
 
   const forceDirectDomainMatcher = buildDomainMatcherFields(forceDirect);
   const forceProxyDomainMatcher = buildDomainMatcherFields(forceProxy);
@@ -838,7 +877,18 @@ export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<strin
   // 4) 用户「强制代理」与 AI 核心域名直达远程防污染 DoH
   // 5) 国内主流域名走 dns-direct，海外主流域名与 AI 进程兜底走 dns-remote
   // 6) DNS 防泄露开启时（默认）：未知尾部域名不向国内 DNS 探测，直接走 dns-remote（方案 A）；关闭时启用 500ms cn-probe 国内探测
-  const dnsRules: Record<string, unknown>[] = [
+  const dnsRules: Record<string, unknown>[] = [];
+  const pushProxiedDns = (matcher: Record<string, unknown>) => {
+    if (fakeIp) {
+      dnsRules.push({
+        ...matcher,
+        query_type: ["A", "AAAA"],
+        server: "dns-fakeip",
+      });
+    }
+    dnsRules.push({ ...matcher, server: "dns-remote" });
+  };
+  dnsRules.push(
     {
       action: "evaluate",
       server: "dns-hosts",
@@ -861,7 +911,7 @@ export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<strin
       clash_mode: "direct",
       server: "dns-direct",
     },
-  ];
+  );
 
   if (forceDirectProcessRegexes.length > 0) {
     dnsRules.push({
@@ -876,44 +926,31 @@ export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<strin
     });
   }
 
-  dnsRules.push({
-    clash_mode: "global",
-    server: "dns-remote",
-  });
+  pushProxiedDns({ clash_mode: "global" });
 
   if (forceProxyProcessRegexes.length > 0) {
-    dnsRules.push({
-      process_path_regex: forceProxyProcessRegexes,
-      server: "dns-remote",
-    });
+    pushProxiedDns({ process_path_regex: forceProxyProcessRegexes });
   }
   if (forceProxyDomainMatcher) {
-    dnsRules.push({
-      ...forceProxyDomainMatcher,
-      server: "dns-remote",
-    });
+    pushProxiedDns(forceProxyDomainMatcher);
   }
   if (aiSuiteProxyEnabled) {
-    dnsRules.push({
-      domain_suffix: AI_SUITE_FORCE_PROXY_DOMAINS,
-      server: "dns-remote",
-    });
+    pushProxiedDns({ domain_suffix: AI_SUITE_FORCE_PROXY_DOMAINS });
   }
   dnsRules.push({
     rule_set: "geosite-cn",
     server: "dns-direct",
   });
-  dnsRules.push({
-    rule_set: "geosite-geolocation-!cn",
-    server: "dns-remote",
-  });
+  pushProxiedDns({ rule_set: "geosite-geolocation-!cn" });
   if (aiSuiteProxyEnabled && aiSuiteProcessRegexes.length > 0) {
-    dnsRules.push({
-      process_path_regex: aiSuiteProcessRegexes,
-      server: "dns-remote",
-    });
+    pushProxiedDns({ process_path_regex: aiSuiteProcessRegexes });
   }
-  if (!dnsLeakProtection) {
+  if (fakeIp) {
+    dnsRules.push({
+      query_type: ["A", "AAAA"],
+      server: "dns-fakeip",
+    });
+  } else if (!dnsLeakProtection) {
     dnsRules.push({
       action: "evaluate",
       server: "dns-direct",
@@ -1114,9 +1151,16 @@ export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<strin
     outbound: "direct",
   });
 
-  routeRules.push({
-    action: "resolve",
-  });
+  routeRules.push(
+    fakeIp
+      ? {
+          action: "resolve",
+          server: dnsLeakProtection ? "dns-remote" : "dns-direct",
+          strategy: "prefer_ipv4",
+          disable_cache: true,
+        }
+      : { action: "resolve" },
+  );
   if (forceDirect.ipCidrs.length > 0) {
     routeRules.push({
       ip_cidr: forceDirect.ipCidrs,
@@ -1168,6 +1212,17 @@ export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<strin
           server: "1.1.1.1",
           detour: "proxy",
         },
+        // 198.19.0.0/16 避开 TUN 地址 198.18.0.1/30。2001:2::/48 不在 route_exclude 的 fc00::/7 里。
+        ...(fakeIp
+          ? [
+              {
+                type: "fakeip",
+                tag: "dns-fakeip",
+                inet4_range: "198.19.0.0/16",
+                inet6_range: "2001:2::/48",
+              },
+            ]
+          : []),
       ],
       rules: dnsRules,
       final: "dns-remote",
@@ -1220,10 +1275,18 @@ export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<strin
       cache_file: {
         enabled: true,
         path: "cache.db",
+        ...(fakeIp ? { store_fakeip: true } : {}),
       },
       clash_api: {
         external_controller: `127.0.0.1:${clashApiPort}`,
         default_mode: input.routingMode,
+        ...(input.clashApiSecret ? { secret: input.clashApiSecret } : {}),
+        ...(input.clashApiAllowedOrigins && input.clashApiAllowedOrigins.length > 0
+          ? {
+              access_control_allow_origin: input.clashApiAllowedOrigins,
+              access_control_allow_private_network: true,
+            }
+          : {}),
       },
     },
   };

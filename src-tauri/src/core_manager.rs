@@ -100,6 +100,18 @@ impl CoreApplyResult {
 pub struct ProbeEndpoints {
     pub clash_api_addr: SocketAddr,
     pub mixed_addr: Option<SocketAddr>,
+    pub clash_api_secret: String,
+}
+
+/// 只接受十六进制 secret，避免把配置里的任意字符串拼进手写 HTTP 报文。
+pub fn clash_authorization_header(secret: &str) -> Result<String, ()> {
+    if secret.is_empty() {
+        return Ok(String::new());
+    }
+    if !secret.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(());
+    }
+    Ok(format!("Authorization: Bearer {secret}\r\n"))
 }
 
 #[derive(Debug, Clone)]
@@ -330,6 +342,7 @@ pub fn is_verified_laynet_orphan(
 pub fn parse_probe_endpoints(config_json: &str) -> ProbeEndpoints {
     let mut clash_api_addr =
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), DEFAULT_CLASH_PORT);
+    let mut clash_api_secret = String::new();
     let mut mixed_addr = Some(SocketAddr::new(
         IpAddr::V4(Ipv4Addr::LOCALHOST),
         DEFAULT_MIXED_PORT,
@@ -345,6 +358,14 @@ pub fn parse_probe_endpoints(config_json: &str) -> ProbeEndpoints {
             if let Some(addr) = parse_loopback_socket_addr(ctrl, DEFAULT_CLASH_PORT) {
                 clash_api_addr = addr;
             }
+        }
+        if let Some(secret) = val
+            .get("experimental")
+            .and_then(|e| e.get("clash_api"))
+            .and_then(|c| c.get("secret"))
+            .and_then(|v| v.as_str())
+        {
+            clash_api_secret = secret.to_string();
         }
 
         if let Some(inbounds) = val.get("inbounds").and_then(|v| v.as_array()) {
@@ -372,6 +393,7 @@ pub fn parse_probe_endpoints(config_json: &str) -> ProbeEndpoints {
     ProbeEndpoints {
         clash_api_addr,
         mixed_addr,
+        clash_api_secret,
     }
 }
 
@@ -398,7 +420,7 @@ fn parse_loopback_socket_addr(raw: &str, default_port: u16) -> Option<SocketAddr
 }
 
 pub fn probe_endpoints_live(endpoints: &ProbeEndpoints) -> bool {
-    if !probe_clash_api_version(endpoints.clash_api_addr) {
+    if !probe_clash_api_version(endpoints.clash_api_addr, &endpoints.clash_api_secret) {
         return false;
     }
     if let Some(mixed_addr) = endpoints.mixed_addr {
@@ -430,15 +452,18 @@ pub fn ensure_local_ports_free(endpoints: &ProbeEndpoints) -> Result<(), String>
     Ok(())
 }
 
-fn probe_clash_api_version(addr: SocketAddr) -> bool {
+fn probe_clash_api_version(addr: SocketAddr, secret: &str) -> bool {
+    let Ok(auth) = clash_authorization_header(secret) else {
+        return false;
+    };
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(400)) else {
         return false;
     };
     let _ = stream.set_read_timeout(Some(Duration::from_millis(450)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(350)));
     let req = format!(
-        "GET /version HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
-        addr
+        "GET /version HTTP/1.1\r\nHost: {}\r\n{}Connection: close\r\n\r\n",
+        addr, auth
     );
     if stream.write_all(req.as_bytes()).is_err() {
         return false;
@@ -968,6 +993,14 @@ impl CoreManager {
             .lock()
             .map(|g| g.snapshot.clone())
             .unwrap_or_default()
+    }
+
+    /// 当前已提交内核的控制端口和 secret。不读磁盘缓存，避免策略标记未放开时托盘无法切模式。
+    pub fn current_clash_probe(&self) -> Option<ProbeEndpoints> {
+        self.session
+            .lock()
+            .ok()
+            .and_then(|guard| guard.last_committed.as_ref().map(|c| c.endpoints.clone()))
     }
 
     pub fn set_pending_exit_error(&self, err: String) {
@@ -2438,6 +2471,21 @@ mod tests {
     }
 
     #[test]
+    fn clash_secret_is_read_from_config_and_rejected_when_not_hex() {
+        let parsed = parse_probe_endpoints(
+            r#"{"experimental":{"clash_api":{"external_controller":"127.0.0.1:9090","secret":"abcd"}}}"#,
+        );
+        assert_eq!(parsed.clash_api_secret, "abcd");
+        assert!(clash_authorization_header("abcd").is_ok());
+        assert!(clash_authorization_header("not hex").is_err());
+        assert_eq!(clash_authorization_header("").unwrap(), "");
+        assert!(!probe_clash_api_version(
+            "127.0.0.1:1".parse().unwrap(),
+            "secret with space"
+        ));
+    }
+
+    #[test]
     fn probe_endpoints_live_validates_http_200_and_mixed_port() {
         let clash_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let clash_addr = clash_listener.local_addr().unwrap();
@@ -2458,6 +2506,7 @@ mod tests {
         let ok = probe_endpoints_live(&ProbeEndpoints {
             clash_api_addr: clash_addr,
             mixed_addr: Some(mixed_addr),
+            clash_api_secret: String::new(),
         });
         let _ = t1.join();
         let _ = t2.join();
@@ -2481,6 +2530,7 @@ mod tests {
         let conflict = ensure_local_ports_free(&ProbeEndpoints {
             clash_api_addr: free_addr,
             mixed_addr: Some(occupied_addr),
+            clash_api_secret: String::new(),
         });
         assert!(conflict.is_err());
         assert!(conflict.unwrap_err().contains("已被其他代理软件占用"));
@@ -2489,6 +2539,7 @@ mod tests {
         let ok = ensure_local_ports_free(&ProbeEndpoints {
             clash_api_addr: free_addr,
             mixed_addr: None,
+            clash_api_secret: String::new(),
         });
         assert!(ok.is_ok());
     }

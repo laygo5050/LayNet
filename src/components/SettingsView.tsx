@@ -33,7 +33,10 @@ export function SettingsView() {
   const autoRefreshSubs = useAppStore((s) => s.autoRefreshSubs);
   const setAutoRefreshSubs = useAppStore((s) => s.setAutoRefreshSubs);
   const dnsLeakProtection = useAppStore((s) => s.dnsLeakProtection);
+  const fakeIpEnabled = useAppStore((s) => s.fakeIpEnabled);
+  const tunMode = useAppStore((s) => s.tunMode);
   const setDnsLeakProtection = useAppStore((s) => s.setDnsLeakProtection);
+  const setFakeIpEnabled = useAppStore((s) => s.setFakeIpEnabled);
   const brutalDownMbps = useAppStore((s) => s.brutalDownMbps);
   const brutalUpMbps = useAppStore((s) => s.brutalUpMbps);
   const setBrutalBandwidth = useAppStore((s) => s.setBrutalBandwidth);
@@ -191,6 +194,33 @@ export function SettingsView() {
             <div
               className={`h-4 w-4 rounded-full bg-white shadow-2xs transition-transform ${
                 dnsLeakProtection ? "translate-x-4" : "translate-x-0"
+              }`}
+            />
+          </div>
+        </button>
+
+        <button
+          type="button"
+          disabled={connecting}
+          onClick={() => void setFakeIpEnabled(!fakeIpEnabled)}
+          title={
+            tunMode
+              ? "TUN 下立刻返回占位地址，海外域名不用先等一次远程解析。国内站和强制直连仍解析真实地址"
+              : "只在 TUN 模式生效。系统代理本来就能直接拿到域名"
+          }
+          className="flex items-center justify-between rounded-[22px] bg-white px-3 py-3 text-left ring-1 ring-black/[0.04] transition hover:ring-black/[0.08] active:scale-[0.99] disabled:opacity-50 dark:bg-[#14171F] dark:ring-white/[0.06] cursor-pointer"
+        >
+          <span className="whitespace-nowrap text-xs font-semibold text-slate-800 dark:text-slate-100">
+            FakeIP
+          </span>
+          <div
+            className={`h-5 w-9 shrink-0 rounded-full p-0.5 transition-colors ${
+              fakeIpEnabled ? "bg-blue-600" : "bg-slate-200 dark:bg-white/[0.12]"
+            }`}
+          >
+            <div
+              className={`h-4 w-4 rounded-full bg-white shadow-2xs transition-transform ${
+                fakeIpEnabled ? "translate-x-4" : "translate-x-0"
               }`}
             />
           </div>

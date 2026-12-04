@@ -15,7 +15,7 @@
 ## 2. 前后端职责红线（重 TypeScript 业务 90% + 极薄 Rust 系统壳 10%）
 
 ### 前端（`src/`）
-- 负责所有单节点分享链接（`vless://`, `hy2://`, `hysteria2://`, `ss://`, `trojan://`）与 Base64/远程订阅的解析。
+- 负责所有单节点分享链接（`vless://`, `vmess://`, `hy2://`, `hysteria2://`, `ss://`, `trojan://`）与 Base64/远程订阅的解析。
 - 负责在内存中合成符合 **`sing-box v1.14+`** 规范的 `running-config.json`。
 - 直接通过 `fetch` 与 `WebSocket` 连接内核 Clash API（`http://127.0.0.1:9090` / `ws://127.0.0.1:9090`），实现：
   - HTTP 204 真连接延迟测速（`GET /proxies/{name}/delay?url=https://www.gstatic.com/generate_204&timeout=5000`）
@@ -55,6 +55,7 @@
      - `hy2://` / `hysteria2://`（含 `sni`、`obfs`、`insecure=1` 及端口跳跃 `mport` 转换为 `sing-box` `"server_ports": ["起始:结束"]` 冒号格式）
      - `ss://`（SIP002 / Legacy Base64）
      - `trojan://`（TLS / WS / gRPC）
+     - `vmess://`（v2rayN Base64 JSON；`port`/`aid` 兼容数字与字符串；`ws`/`grpc`/`http`/`httpupgrade`。kcp、quic、xhttp 与 TCP HTTP 头混淆跳过并说明原因）
    - 严禁用 ICMP Ping，统一走 Clash API HTTP 204 测速，默认置顶 `auto` (`urltest`) 自动择优组。
 
 4. **桌面生存套件**

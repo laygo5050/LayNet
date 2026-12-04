@@ -227,13 +227,47 @@ fn release_window_to_tray(app: AppHandle) {
     }
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RawTextResponse {
+    body: String,
+    subscription_userinfo: Option<String>,
+}
+
+/// 取最后一次 HTTP 响应上的 `subscription-userinfo`。最终响应没有该头时不沿用重定向前的值。
+pub fn last_subscription_userinfo(header_dump: &str) -> Option<String> {
+    let normalized = header_dump.replace("\r\n", "\n");
+    let mut found = None;
+    for block in normalized.split("\n\n") {
+        let mut is_http = false;
+        let mut block_value = None;
+        for line in block.lines() {
+            if line.starts_with("HTTP/") {
+                is_http = true;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                if name.trim().eq_ignore_ascii_case("subscription-userinfo") {
+                    let trimmed = value.trim();
+                    if !trimmed.is_empty() {
+                        block_value = Some(trimmed.to_string());
+                    }
+                }
+            }
+        }
+        if is_http {
+            found = block_value;
+        }
+    }
+    found
+}
+
 /// 纯文本 HTTP 读取通道（仅用于绕过 WebView CORS 拉取远程订阅原始文本，绝不解析节点内容）
 /// 内核连接中优先走本地代理端口拉取被墙订阅，若当前节点全失效则自动回退直连救活订阅；禁用 glob 通配符支持 IPv6/花括号 URL
 #[tauri::command]
 async fn fetch_raw_text(
     core: tauri::State<'_, CoreManager>,
     url: String,
-) -> Result<String, String> {
+) -> Result<RawTextResponse, String> {
     let trimmed = url.trim().to_string();
     let lower = trimmed.to_ascii_lowercase();
     if !lower.starts_with("http://") && !lower.starts_with("https://") {
@@ -244,7 +278,16 @@ async fn fetch_raw_text(
     tauri::async_runtime::spawn_blocking(move || {
         #[cfg(windows)]
         {
-            let run_curl = |via_proxy: bool| -> Result<String, String> {
+            let run_curl = |via_proxy: bool| -> Result<RawTextResponse, String> {
+                let header_path = std::env::temp_dir().join(format!(
+                    "laynet-sub-headers-{}-{}.txt",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0)
+                ));
+                let header_arg = header_path.to_string_lossy().to_string();
                 let mut cmd = std::process::Command::new("curl.exe");
                 cmd.args([
                     "-sSLg",
@@ -256,6 +299,8 @@ async fn fetch_raw_text(
                     "14",
                     "-A",
                     "LayNet/0.1 (sing-box; clash.meta)",
+                    "-D",
+                    &header_arg,
                 ]);
                 if via_proxy {
                     cmd.args(["-x", "http://127.0.0.1:7890"]);
@@ -268,6 +313,8 @@ async fn fetch_raw_text(
                 let out = cmd
                     .output()
                     .map_err(|e| format!("调用系统网络请求失败: {}", e))?;
+                let header_dump = fs::read_to_string(&header_path).unwrap_or_default();
+                let _ = fs::remove_file(&header_path);
                 if !out.status.success() {
                     let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
                     return Err(if err.is_empty() {
@@ -276,7 +323,10 @@ async fn fetch_raw_text(
                         err
                     });
                 }
-                Ok(String::from_utf8_lossy(&out.stdout).to_string())
+                Ok(RawTextResponse {
+                    body: String::from_utf8_lossy(&out.stdout).to_string(),
+                    subscription_userinfo: last_subscription_userinfo(&header_dump),
+                })
             };
 
             if use_local_proxy {
@@ -491,5 +541,16 @@ mod tests {
         fs::create_dir_all(&expected).unwrap();
         assert_eq!(detect_portable_data_dir_in(&dir), Some(expected));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn subscription_userinfo_uses_the_final_response_only() {
+        let dump = "HTTP/1.1 302 Found\r\nsubscription-userinfo: upload=1; download=1; total=9; expire=1\r\n\r\nHTTP/1.1 200 OK\r\nSubscription-Userinfo: upload=2; download=3; total=10; expire=0\r\n\r\n";
+        assert_eq!(
+            last_subscription_userinfo(dump).as_deref(),
+            Some("upload=2; download=3; total=10; expire=0")
+        );
+        let without = "HTTP/1.1 302 Found\r\nsubscription-userinfo: upload=1\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n";
+        assert_eq!(last_subscription_userinfo(without), None);
     }
 }

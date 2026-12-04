@@ -14,7 +14,7 @@
 
 ## 架构红线
 1. **90% 前端 TypeScript + 10% Rust 系统壳**：
-   - 所有节点协议解析（`vless://`, `hy2://`, `hysteria2://`, `ss://`, `trojan://`、Base64 订阅、远程订阅）、`sing-box v1.14+` 配置生成、Clash API (`fetch` + `WebSocket`) 测速/切节点/分流热更新/流量连接日志监控均在 `src/` TypeScript 完成。
+   - 所有节点协议解析（`vless://`, `vmess://`, `hy2://`, `hysteria2://`, `ss://`, `trojan://`、Base64 订阅、远程订阅）、`sing-box v1.14+` 配置生成、Clash API (`fetch` + `WebSocket`) 测速/切节点/分流热更新/流量连接日志监控均在 `src/` TypeScript 完成。
    - `src-tauri/` 严禁包含任何节点协议解析代码，仅负责：配置落盘、`wintun.dll` 同目录保障、无黑框（`CREATE_NO_WINDOW`）启停 `laynet-core`、Win32 系统代理设置与 `InternetSetOptionW` 刷新、单实例锁、开机自启（`--silent`）、三态托盘图标与右键菜单、管理员权限检测与 UAC/`LayNetService` 提权、防断网守卫。
 
 2. **`sing-box v1.14+` 严格兼容规范**：

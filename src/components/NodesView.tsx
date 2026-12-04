@@ -15,7 +15,7 @@ import {
   X,
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
-import { formatRelativeTime } from "../lib/formatters";
+import { formatRelativeTime, formatSubscriptionQuota } from "../lib/formatters";
 import { resolveHy2CongestionControl } from "../lib/configBuilder";
 import { writeClipboardText } from "../lib/tauriBridge";
 import { getNodeDisplayMap, resolveNodeDisplayName } from "../lib/uriParser";
@@ -49,6 +49,13 @@ function getNodeBadge(node: ProxyNode): { label: string; color: string } {
       label: "SS",
       color:
         "bg-cyan-500/12 text-cyan-700 dark:bg-cyan-500/20 dark:text-cyan-300",
+    };
+  }
+  if (node.protocol === "vmess") {
+    return {
+      label: "VMESS",
+      color:
+        "bg-teal-500/12 text-teal-700 dark:bg-teal-500/20 dark:text-teal-300",
     };
   }
   return {
@@ -360,6 +367,11 @@ export function NodesView() {
                   <span className="text-[10px] text-slate-400">
                     {formatRelativeTime(sub.updatedAt)}
                   </span>
+                  {formatSubscriptionQuota(sub) && (
+                    <span className="text-[10px] text-slate-400">
+                      {formatSubscriptionQuota(sub)}
+                    </span>
+                  )}
                   <button
                     type="button"
                     onClick={() => void refreshSubscription(sub.id, false)}

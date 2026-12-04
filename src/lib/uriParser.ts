@@ -10,7 +10,16 @@ const SUPPORTED_SCHEMES = [
   "hysteria2://",
   "ss://",
   "trojan://",
+  "vmess://",
 ];
+
+const VMESS_SECURITY = new Set([
+  "auto",
+  "aes-128-gcm",
+  "chacha20-poly1305",
+  "none",
+  "zero",
+]);
 
 function safeDecodeURIComponent(val: string): string {
   try {
@@ -600,6 +609,140 @@ function parseShadowsocksUri(uri: string): ProxyNode | null {
   };
 }
 
+function encodeBase64Utf8(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary);
+}
+
+function readLooseInt(value: unknown): number | null {
+  if (typeof value === "number" && Number.isFinite(value)) return Math.trunc(value);
+  if (typeof value === "string" && /^-?\d+$/.test(value.trim())) return Number(value.trim());
+  return null;
+}
+
+function readLooseBool(value: unknown): boolean {
+  if (typeof value === "boolean") return value;
+  if (typeof value === "number") return value === 1;
+  if (typeof value !== "string") return false;
+  const text = value.trim().toLowerCase();
+  return text === "1" || text === "true" || text === "tls" || text === "yes";
+}
+
+export type VmessParseResult =
+  | { ok: true; node: ProxyNode }
+  | { ok: false; reason: string };
+
+/**
+ * v2rayN 的 `vmess://` 是 Base64(JSON)。`port` / `aid` 既可能是数字也可能是字符串。
+ * kcp、quic、xhttp 以及 TCP 的 HTTP 头混淆不能降级成裸 TCP。
+ */
+export function parseVmessShareJson(payload: Record<string, unknown>): VmessParseResult {
+  const server = typeof payload.add === "string" ? payload.add.trim() : "";
+  const port = readLooseInt(payload.port);
+  const uuid = typeof payload.id === "string" ? payload.id.trim() : "";
+  if (!server || port === null || port < 1 || port > 65535 || !uuid) {
+    return { ok: false, reason: "VMess 链接缺少服务器、端口或 UUID，已跳过" };
+  }
+
+  const securityRaw = typeof payload.scy === "string" ? payload.scy.trim().toLowerCase() : "";
+  const security = securityRaw || "auto";
+  if (!VMESS_SECURITY.has(security)) {
+    return { ok: false, reason: `VMess 加密 ${security} 不受支持，已跳过` };
+  }
+
+  const alterRaw = payload.aid === undefined ? 0 : readLooseInt(payload.aid);
+  if (alterRaw === null || alterRaw < 0 || alterRaw > 65535) {
+    return { ok: false, reason: "VMess alterId 无效，已跳过" };
+  }
+
+  const net = typeof payload.net === "string" ? payload.net.trim().toLowerCase() : "tcp";
+  const headerType = typeof payload.type === "string" ? payload.type.trim().toLowerCase() : "none";
+  const host = typeof payload.host === "string" ? payload.host.trim() : "";
+  const path = typeof payload.path === "string" ? payload.path : "";
+  let transport: NodeTransportConfig | undefined;
+  if (!net || net === "tcp" || net === "raw" || net === "none") {
+    if (headerType && headerType !== "none") {
+      return { ok: false, reason: `VMess 使用了不支持的传输层 ${headerType}，已跳过` };
+    }
+  } else if (net === "ws" || net === "websocket") {
+    let rawPath = path || "/";
+    if (!rawPath.startsWith("/")) rawPath = `/${rawPath}`;
+    transport = { type: "ws", path: rawPath, ...(host ? { host } : {}) };
+  } else if (net === "httpupgrade") {
+    let rawPath = path || "/";
+    if (!rawPath.startsWith("/")) rawPath = `/${rawPath}`;
+    transport = { type: "httpupgrade", path: rawPath, ...(host ? { host } : {}) };
+  } else if (net === "grpc" || net === "gun") {
+    transport = { type: "grpc", serviceName: path.replace(/^\//, "") };
+  } else if (net === "http" || net === "h2") {
+    transport = {
+      type: "http",
+      path: path || "/",
+      ...(host ? { host } : {}),
+    };
+  } else {
+    return { ok: false, reason: `VMess 使用了不支持的传输层 ${net}，已跳过` };
+  }
+
+  const tlsEnabled = readLooseBool(payload.tls);
+  const sni =
+    (typeof payload.sni === "string" && payload.sni.trim()) ||
+    (tlsEnabled ? host || server : "");
+  const alpnRaw = typeof payload.alpn === "string" ? payload.alpn : "";
+  const alpn = alpnRaw
+    .split(",")
+    .map((item) => item.trim())
+    .filter(Boolean);
+  const fingerprint = typeof payload.fp === "string" ? payload.fp.trim() : "";
+  const insecure = readLooseBool(payload.allowInsecure) || readLooseBool(payload.insecure);
+  const remark = typeof payload.ps === "string" ? payload.ps.trim() : "";
+  const name = remark || `VMess ${server}:${port}`;
+  const id = makeNodeId();
+  return {
+    ok: true,
+    node: {
+      id,
+      tag: makeStableOutboundTag(id),
+      name,
+      protocol: "vmess",
+      server,
+      serverPort: port,
+      rawUri: `vmess://${encodeBase64Utf8(JSON.stringify(payload))}`,
+      vmess: {
+        uuid,
+        security,
+        alterId: alterRaw,
+        tlsEnabled,
+        ...(sni ? { serverName: sni } : {}),
+        ...(insecure ? { insecure: true } : {}),
+        ...(alpn.length > 0 ? { alpn } : {}),
+        ...(fingerprint ? { fingerprint } : {}),
+        ...(transport ? { transport } : {}),
+      },
+    },
+  };
+}
+
+function parseVmessUri(uri: string): VmessParseResult {
+  const encoded = uri.slice("vmess://".length).trim();
+  const hashIdx = encoded.indexOf("#");
+  const body = hashIdx === -1 ? encoded : encoded.slice(0, hashIdx);
+  const decoded = decodeBase64Utf8(body);
+  if (!decoded) return { ok: false, reason: "VMess 链接不是有效的 Base64 JSON，已跳过" };
+  let payload: unknown;
+  try {
+    payload = JSON.parse(decoded);
+  } catch {
+    return { ok: false, reason: "VMess 链接不是有效的 Base64 JSON，已跳过" };
+  }
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    return { ok: false, reason: "VMess 链接不是有效的 Base64 JSON，已跳过" };
+  }
+  return parseVmessShareJson(payload as Record<string, unknown>);
+}
+
 function parseTrojanUri(uri: string): ProxyNode | null {
   const parsed = dissectStandardProxyUri(uri, 443);
   if (!parsed || !parsed.userinfo) return null;
@@ -655,6 +798,10 @@ export function parseSingleShareUri(rawLine: string): ProxyNode | null {
   }
   if (lower.startsWith("ss://")) return parseShadowsocksUri(line);
   if (lower.startsWith("trojan://")) return parseTrojanUri(line);
+  if (lower.startsWith("vmess://")) {
+    const parsed = parseVmessUri(line);
+    return parsed.ok ? parsed.node : null;
+  }
   return null;
 }
 
@@ -715,6 +862,16 @@ export function parseShareBatch(
   for (const line of lines) {
     if (shareUriRequiresUnsupportedCertPin(line)) {
       skipped.push({ raw: line, reason: HYSTERIA2_CERT_PIN_SKIP_REASON });
+      continue;
+    }
+    if (line.toLowerCase().startsWith("vmess://")) {
+      const parsed = parseVmessUri(line);
+      if (!parsed.ok) {
+        skipped.push({ raw: line, reason: parsed.reason });
+        continue;
+      }
+      if (subscriptionId) parsed.node.subscriptionId = subscriptionId;
+      nodes.push(parsed.node);
       continue;
     }
     const parsed = parseSingleShareUri(line);
@@ -871,6 +1028,21 @@ export function getNodeConnectionKey(node: ProxyNode): string {
       password: node.shadowsocks.password,
       plugin: node.shadowsocks.plugin ?? "",
       pluginOpts: node.shadowsocks.pluginOpts ?? "",
+    });
+  }
+
+  if (node.protocol === "vmess" && node.vmess) {
+    return JSON.stringify({
+      ...base,
+      uuid: node.vmess.uuid,
+      security: node.vmess.security,
+      alterId: node.vmess.alterId,
+      tlsEnabled: node.vmess.tlsEnabled,
+      serverName: node.vmess.serverName ?? "",
+      insecure: Boolean(node.vmess.insecure),
+      alpn: node.vmess.alpn ?? [],
+      fingerprint: node.vmess.fingerprint ?? "",
+      transport: normalizeTransportForKey(node.vmess.transport),
     });
   }
 

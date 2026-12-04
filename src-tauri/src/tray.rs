@@ -13,7 +13,7 @@ use tauri::{
 use tauri_plugin_clipboard_manager::ClipboardExt;
 
 use crate::{
-    core_manager::{CoreApplyRequest, CoreManager, StopReason},
+    core_manager::{clash_authorization_header, CoreApplyRequest, CoreManager, StopReason},
     proxy::force_disable_system_proxy,
 };
 
@@ -116,8 +116,14 @@ pub fn terminal_proxy_command_for(shell: Option<&str>) -> &'static str {
 }
 
 /// 零依赖极速本地 PATCH Clash API `/configs`（用于 WebView2 销毁状态下直接热切换规则/全局/直连模式）
-fn patch_clash_mode_headless(mode: &str) -> bool {
-    let addr: SocketAddr = "127.0.0.1:9090".parse().unwrap();
+fn patch_clash_mode_headless(app: &AppHandle, mode: &str) -> bool {
+    let Some(endpoints) = app.state::<CoreManager>().current_clash_probe() else {
+        return false;
+    };
+    let Ok(auth) = clash_authorization_header(&endpoints.clash_api_secret) else {
+        return false;
+    };
+    let addr = endpoints.clash_api_addr;
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(600)) else {
         return false;
     };
@@ -125,9 +131,8 @@ fn patch_clash_mode_headless(mode: &str) -> bool {
     let _ = stream.set_write_timeout(Some(Duration::from_millis(600)));
     let body = format!("{{\"mode\":\"{}\"}}", mode);
     let req = format!(
-        "PATCH /configs HTTP/1.1\r\nHost: 127.0.0.1:9090\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        body.len(),
-        body
+        "PATCH /configs HTTP/1.1\r\nHost: {}\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        addr, auth, body.len(), body
     );
     if stream.write_all(req.as_bytes()).is_err() {
         return false;
@@ -321,7 +326,7 @@ fn handle_tray_action(app: &AppHandle, action: &str) {
             let app = app.clone();
             tauri::async_runtime::spawn_blocking(move || {
                 let core = app.state::<CoreManager>();
-                if !core.is_running() || patch_clash_mode_headless(&mode) {
+                if !core.is_running() || patch_clash_mode_headless(&app, &mode) {
                     core.update_headless_routing_mode(&app, &mode);
                 }
             });

@@ -126,15 +126,24 @@ export async function syncTrayState(payload: {
   }
 }
 
-export async function fetchSubscriptionText(url: string): Promise<string> {
+export async function fetchSubscriptionText(url: string): Promise<{
+  body: string;
+  subscriptionUserinfo: string | null;
+}> {
   if (isTauriRuntime()) {
-    return invoke<string>("fetch_raw_text", { url });
+    return invoke<{ body: string; subscriptionUserinfo: string | null }>(
+      "fetch_raw_text",
+      { url },
+    );
   }
   const res = await fetch(url);
   if (!res.ok) {
     throw new Error(`HTTP ${res.status}`);
   }
-  return res.text();
+  return {
+    body: await res.text(),
+    subscriptionUserinfo: res.headers.get("subscription-userinfo"),
+  };
 }
 
 export async function readClipboardText(): Promise<string> {
