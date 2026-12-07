@@ -6,10 +6,23 @@ import {
   Trash2,
 } from "lucide-react";
 import { useMemo, useState } from "react";
+import { ADBLOCK_RULE_SETS } from "../lib/configBuilder";
 import { extractProcessName, formatBytes } from "../lib/formatters";
 import { getNodeDisplayMap, resolveNodeDisplayName } from "../lib/uriParser";
 import { useAppStore } from "../store/useAppStore";
 import { useTelemetryStore } from "../store/useTelemetryStore";
+import type { ClashConnection } from "../types/proxy";
+
+function isRejectedConnection(conn: ClashConnection): boolean {
+  const lowerChains = conn.chains.map((c) => c.toLowerCase());
+  const lowerRule = `${conn.rule} ${conn.rulePayload}`.toLowerCase();
+  return (
+    lowerChains.includes("reject") ||
+    lowerChains.includes("block") ||
+    lowerRule.includes("reject") ||
+    ADBLOCK_RULE_SETS.some((ruleSet) => lowerRule.includes(ruleSet.tag))
+  );
+}
 
 const BRUTAL_PRESETS = [
   {
@@ -37,6 +50,8 @@ export function SettingsView() {
   const tunMode = useAppStore((s) => s.tunMode);
   const setDnsLeakProtection = useAppStore((s) => s.setDnsLeakProtection);
   const setFakeIpEnabled = useAppStore((s) => s.setFakeIpEnabled);
+  const adBlockEnabled = useAppStore((s) => s.adBlockEnabled);
+  const setAdBlockEnabled = useAppStore((s) => s.setAdBlockEnabled);
   const brutalDownMbps = useAppStore((s) => s.brutalDownMbps);
   const brutalUpMbps = useAppStore((s) => s.brutalUpMbps);
   const setBrutalBandwidth = useAppStore((s) => s.setBrutalBandwidth);
@@ -89,12 +104,15 @@ export function SettingsView() {
         .join(" ")
         .toLowerCase();
       const rawChain = c.chains.join(" ").toLowerCase();
+      const isRejected = isRejectedConnection(c);
       return (
         proc.includes(q) ||
         target.includes(q) ||
         rule.includes(q) ||
         chainLabels.includes(q) ||
-        rawChain.includes(q)
+        rawChain.includes(q) ||
+        (isRejected &&
+          ("已拦截".includes(q) || "拦截".includes(q) || "reject".includes(q)))
       );
     });
   }, [connections, filterText, nodes, displayMap]);
@@ -111,11 +129,11 @@ export function SettingsView() {
   return (
     <div className="flex h-full flex-col gap-3 p-4 pl-3 overflow-hidden">
       {/* 上半区：极简圆角开关卡片组 */}
-      <div className="grid grid-cols-5 gap-2">
+      <div className="grid grid-cols-4 gap-2">
         <button
           type="button"
           onClick={() => void toggleAutostart()}
-          className="flex items-center justify-between rounded-[22px] bg-white px-3 py-3 text-left ring-1 ring-black/[0.04] transition hover:ring-black/[0.08] active:scale-[0.99] dark:bg-[#14171F] dark:ring-white/[0.06] cursor-pointer"
+          className="flex items-center justify-between rounded-[22px] bg-white px-3.5 py-2.5 text-left ring-1 ring-black/[0.04] transition hover:ring-black/[0.08] active:scale-[0.99] dark:bg-[#14171F] dark:ring-white/[0.06] cursor-pointer"
         >
           <span className="whitespace-nowrap text-xs font-semibold text-slate-800 dark:text-slate-100">
             开机自启
@@ -137,7 +155,7 @@ export function SettingsView() {
           type="button"
           onClick={() => setAutoRestoreConnect(!autoRestoreConnect)}
           title="打开软件或开机静默启动时，自动恢复上次的连接状态"
-          className="flex items-center justify-between rounded-[22px] bg-white px-3 py-3 text-left ring-1 ring-black/[0.04] transition hover:ring-black/[0.08] active:scale-[0.99] dark:bg-[#14171F] dark:ring-white/[0.06] cursor-pointer"
+          className="flex items-center justify-between rounded-[22px] bg-white px-3.5 py-2.5 text-left ring-1 ring-black/[0.04] transition hover:ring-black/[0.08] active:scale-[0.99] dark:bg-[#14171F] dark:ring-white/[0.06] cursor-pointer"
         >
           <span className="whitespace-nowrap text-xs font-semibold text-slate-800 dark:text-slate-100">
             启动自连
@@ -158,7 +176,7 @@ export function SettingsView() {
         <button
           type="button"
           onClick={() => setAutoRefreshSubs(!autoRefreshSubs)}
-          className="flex items-center justify-between rounded-[22px] bg-white px-3 py-3 text-left ring-1 ring-black/[0.04] transition hover:ring-black/[0.08] active:scale-[0.99] dark:bg-[#14171F] dark:ring-white/[0.06] cursor-pointer"
+          className="flex items-center justify-between rounded-[22px] bg-white px-3.5 py-2.5 text-left ring-1 ring-black/[0.04] transition hover:ring-black/[0.08] active:scale-[0.99] dark:bg-[#14171F] dark:ring-white/[0.06] cursor-pointer"
         >
           <span className="whitespace-nowrap text-xs font-semibold text-slate-800 dark:text-slate-100">
             静默更订阅
@@ -181,7 +199,7 @@ export function SettingsView() {
           disabled={connecting}
           onClick={() => void setDnsLeakProtection(!dnsLeakProtection)}
           title="开启后未知域名仅经代理走远程 DoH 解析，不向国内 DNS 探测；常用国内站与冷门国内 IP 仍自动直连"
-          className="flex items-center justify-between rounded-[22px] bg-white px-3 py-3 text-left ring-1 ring-black/[0.04] transition hover:ring-black/[0.08] active:scale-[0.99] disabled:opacity-50 dark:bg-[#14171F] dark:ring-white/[0.06] cursor-pointer"
+          className="flex items-center justify-between rounded-[22px] bg-white px-3.5 py-2.5 text-left ring-1 ring-black/[0.04] transition hover:ring-black/[0.08] active:scale-[0.99] disabled:opacity-50 dark:bg-[#14171F] dark:ring-white/[0.06] cursor-pointer"
         >
           <span className="whitespace-nowrap text-xs font-semibold text-slate-800 dark:text-slate-100">
             DNS防泄露
@@ -208,7 +226,7 @@ export function SettingsView() {
               ? "TUN 下立刻返回占位地址，海外域名不用先等一次远程解析。国内站和强制直连仍解析真实地址"
               : "只在 TUN 模式生效。系统代理本来就能直接拿到域名"
           }
-          className="flex items-center justify-between rounded-[22px] bg-white px-3 py-3 text-left ring-1 ring-black/[0.04] transition hover:ring-black/[0.08] active:scale-[0.99] disabled:opacity-50 dark:bg-[#14171F] dark:ring-white/[0.06] cursor-pointer"
+          className="flex items-center justify-between rounded-[22px] bg-white px-3.5 py-2.5 text-left ring-1 ring-black/[0.04] transition hover:ring-black/[0.08] active:scale-[0.99] disabled:opacity-50 dark:bg-[#14171F] dark:ring-white/[0.06] cursor-pointer"
         >
           <span className="whitespace-nowrap text-xs font-semibold text-slate-800 dark:text-slate-100">
             FakeIP
@@ -228,10 +246,33 @@ export function SettingsView() {
 
         <button
           type="button"
+          disabled={connecting}
+          onClick={() => void setAdBlockEnabled(!adBlockEnabled)}
+          title="融合秋风低误杀规则与 DustinWin anti-AD（ads.srs），命中任一即拦截（默认开启）；内置支付/登录安全白名单，全局直连或自定义规则自动放行"
+          className="flex items-center justify-between rounded-[22px] bg-white px-3.5 py-2.5 text-left ring-1 ring-black/[0.04] transition hover:ring-black/[0.08] active:scale-[0.99] disabled:opacity-50 dark:bg-[#14171F] dark:ring-white/[0.06] cursor-pointer"
+        >
+          <span className="whitespace-nowrap text-xs font-semibold text-slate-800 dark:text-slate-100">
+            去广告防追踪
+          </span>
+          <div
+            className={`h-5 w-9 shrink-0 rounded-full p-0.5 transition-colors ${
+              adBlockEnabled ? "bg-blue-600" : "bg-slate-200 dark:bg-white/[0.12]"
+            }`}
+          >
+            <div
+              className={`h-4 w-4 rounded-full bg-white shadow-2xs transition-transform ${
+                adBlockEnabled ? "translate-x-4" : "translate-x-0"
+              }`}
+            />
+          </div>
+        </button>
+
+        <button
+          type="button"
           onClick={() => {
             if (!isAdmin) setShowTunPrivilegeModal(true);
           }}
-          className="flex items-center justify-between rounded-[22px] bg-white px-3 py-3 text-left ring-1 ring-black/[0.04] transition hover:ring-black/[0.08] active:scale-[0.99] dark:bg-[#14171F] dark:ring-white/[0.06] cursor-pointer"
+          className="flex items-center justify-between rounded-[22px] bg-white px-3.5 py-2.5 text-left ring-1 ring-black/[0.04] transition hover:ring-black/[0.08] active:scale-[0.99] dark:bg-[#14171F] dark:ring-white/[0.06] cursor-pointer"
         >
           <span className="whitespace-nowrap text-xs font-semibold text-slate-800 dark:text-slate-100">
             {isAdmin ? "管理员就绪" : "获取权限"}
@@ -460,9 +501,11 @@ export function SettingsView() {
                   const finalOutbound =
                     resolveNodeDisplayName(nodes, rawOutbound, displayMap) ??
                     rawOutbound;
+                  const isRejected = isRejectedConnection(conn);
                   const isDirect =
-                    rawOutbound.toLowerCase() === "direct" ||
-                    conn.chains.some((c) => c.toLowerCase() === "direct");
+                    !isRejected &&
+                    (rawOutbound.toLowerCase() === "direct" ||
+                      conn.chains.some((c) => c.toLowerCase() === "direct"));
                   const ruleText = conn.rulePayload || conn.rule || "final";
 
                   return (
@@ -492,12 +535,18 @@ export function SettingsView() {
 
                         <span
                           className={`rounded-full px-2.5 py-0.5 font-mono text-[10px] font-semibold ${
-                            isDirect
-                              ? "bg-emerald-500/12 text-emerald-600 dark:text-emerald-400"
-                              : "bg-blue-500/12 text-blue-600 dark:text-blue-400"
+                            isRejected
+                              ? "bg-rose-500/12 text-rose-600 dark:text-rose-400"
+                              : isDirect
+                                ? "bg-emerald-500/12 text-emerald-600 dark:text-emerald-400"
+                                : "bg-blue-500/12 text-blue-600 dark:text-blue-400"
                           }`}
                         >
-                          {isDirect ? "直连" : finalOutbound}
+                          {isRejected
+                            ? "已拦截"
+                            : isDirect
+                              ? "直连"
+                              : finalOutbound}
                         </span>
 
                         <span className="w-14 text-right font-mono text-[10px] tabular-nums text-slate-400">

@@ -21,11 +21,19 @@ export function ToastContainer() {
           ) : (
             <Info className="h-3.5 w-3.5 shrink-0 text-blue-400 dark:text-blue-600" />
           )}
-          <span className="max-w-[340px] truncate">{t.message}</span>
+          <span
+            className={
+              t.type === "error"
+                ? "max-w-[min(480px,70vw)] wrap-anywhere select-text"
+                : "max-w-[340px] truncate"
+            }
+          >
+            {t.message}
+          </span>
           <button
             type="button"
             onClick={() => dismissToast(t.id)}
-            className="ml-0.5 rounded-full p-0.5 opacity-60 hover:opacity-100 cursor-pointer"
+            className="ml-0.5 shrink-0 rounded-full p-0.5 opacity-60 hover:opacity-100 cursor-pointer"
           >
             <X className="h-3 w-3" />
           </button>

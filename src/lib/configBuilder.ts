@@ -153,6 +153,55 @@ export const AI_SUITE_FORCE_PROXY_DOMAINS = [
   "gallerycdn.vsassets.io",
 ];
 
+/**
+ * 去广告双规则并集：秋风极低误杀名单 + DustinWin anti-AD（ads.srs）。
+ * 路由里 `rule_set` 写成数组，命中任一规则集即视为广告/追踪域名。
+ * DustinWin 使用 sing-box v1.14+ 的 binary 规则集（version 5）。
+ */
+export const ADBLOCK_RULE_SETS = [
+  {
+    tag: "awavenue-ads",
+    format: "source" as const,
+    url: "https://raw.githubusercontent.com/TG-Twilight/AWAvenue-Ads-Rule/main/Filters/AWAvenue-Ads-Rule-Singbox.json",
+  },
+  {
+    tag: "dustinwin-ads",
+    format: "binary" as const,
+    url: "https://github.com/DustinWin/ruleset_geodata/releases/download/sing-box-ruleset/ads.srs",
+  },
+];
+export const ADBLOCK_SAFE_ALLOWLIST_DOMAINS = [
+  "alipay.com",
+  "alipayobjects.com",
+  "tenpay.com",
+  "pay.weixin.qq.com",
+  "wx.qq.com",
+  "weixin.qq.com",
+  "unionpay.com",
+  "95516.com",
+  "login.microsoftonline.com",
+  "login.live.com",
+  "account.microsoft.com",
+  "windowsupdate.com",
+  "update.microsoft.com",
+  "appleid.apple.com",
+  "idmsa.apple.com",
+  "push.apple.com",
+  "accounts.google.com",
+  "recaptcha.net",
+  "hcaptcha.com",
+  "challenges.cloudflare.com",
+  "auth0.com",
+  "arkoselabs.com",
+  "funcaptcha.com",
+  "statsigapi.net",
+  "featuregates.org",
+  "github.com",
+  "githubusercontent.com",
+  "npmjs.org",
+  "pypi.org",
+];
+
 export interface BuildSingBoxConfigInput {
   nodes: ProxyNode[];
   selectedOutbound: string;
@@ -162,6 +211,7 @@ export interface BuildSingBoxConfigInput {
   forceDirectText: string;
   aiSuiteProxyEnabled?: boolean;
   dnsLeakProtection?: boolean;
+  adBlockEnabled?: boolean;
   brutalDownMbps?: number;
   brutalUpMbps?: number;
   /** 仅 TUN 打开时生效。立刻返回占位地址，由节点解析真实 IP。 */
@@ -838,7 +888,7 @@ export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<strin
       type: "tun",
       tag: "tun-in",
       interface_name: "LayTun",
-      address: ["198.18.0.1/30", "fdfe:dcba:9876::1/126"],
+      address: ["198.18.0.1/30"],
       mtu: 1480,
       auto_route: true,
       strict_route: true,
@@ -863,6 +913,20 @@ export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<strin
   const aiSuiteProxyEnabled = input.aiSuiteProxyEnabled ?? true;
   const dnsLeakProtection = input.dnsLeakProtection ?? true;
   const fakeIp = Boolean(input.tunMode && input.fakeIpEnabled);
+  const adBlockEnabled = input.adBlockEnabled ?? true;
+
+  const createAdBlockRejectRule = (): Record<string, unknown> => ({
+    type: "logical",
+    mode: "and",
+    rules: [
+      { rule_set: ADBLOCK_RULE_SETS.map((ruleSet) => ruleSet.tag) },
+      {
+        domain_suffix: ADBLOCK_SAFE_ALLOWLIST_DOMAINS,
+        invert: true,
+      },
+    ],
+    action: "reject",
+  });
 
   const forceDirectDomainMatcher = buildDomainMatcherFields(forceDirect);
   const forceProxyDomainMatcher = buildDomainMatcherFields(forceProxy);
@@ -872,11 +936,12 @@ export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<strin
 
   // 多层防污染 DNS 规则（sing-box v1.14+ 标准格式）：
   // 1) 本机 hosts 内存 0ms 优先命中
-  // 2) 私有/局域网域名走系统本地 DNS，不泄露到公网
+  // 2) 私有/局域网域名走系统本地 DNS，不泄露到公网；TUN 模式下随后对公网 AAAA 返回空 NOERROR，防止无 IPv6 代理节点黑洞或双栈泄露
   // 3) 全局直连 / 用户「强制直连」始终优先走国内 DNS（即使切到全局代理模式也尊重强制直连白名单）
-  // 4) 用户「强制代理」与 AI 核心域名直达远程防污染 DoH
-  // 5) 国内主流域名走 dns-direct，海外主流域名与 AI 进程兜底走 dns-remote
-  // 6) DNS 防泄露开启时（默认）：未知尾部域名不向国内 DNS 探测，直接走 dns-remote（方案 A）；关闭时启用 500ms cn-probe 国内探测
+  // 4) 用户「强制代理」与 AI 核心域名直达远程防污染 DoH，置于去广告规则之上防误杀
+  // 5) 去广告拦截（启用时，秋风与 DustinWin ads 命中任一即拒绝；位于用户白名单与 AI 套件之后、全局代理与常规分流之前）
+  // 6) 国内主流域名走 dns-direct，海外主流域名与 AI 进程兜底走 dns-remote
+  // 7) DNS 防泄露开启时（默认）：未知尾部域名不向国内 DNS 探测，直接走 dns-remote（方案 A）；关闭时启用 500ms cn-probe 国内探测
   const dnsRules: Record<string, unknown>[] = [];
   const pushProxiedDns = (matcher: Record<string, unknown>) => {
     if (fakeIp) {
@@ -907,11 +972,18 @@ export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<strin
       rule_set: "geosite-private",
       server: "dns-local",
     },
-    {
-      clash_mode: "direct",
-      server: "dns-direct",
-    },
   );
+  if (input.tunMode) {
+    dnsRules.push({
+      query_type: ["AAAA"],
+      action: "predefined",
+      rcode: "NOERROR",
+    });
+  }
+  dnsRules.push({
+    clash_mode: "direct",
+    server: "dns-direct",
+  });
 
   if (forceDirectProcessRegexes.length > 0) {
     dnsRules.push({
@@ -926,8 +998,6 @@ export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<strin
     });
   }
 
-  pushProxiedDns({ clash_mode: "global" });
-
   if (forceProxyProcessRegexes.length > 0) {
     pushProxiedDns({ process_path_regex: forceProxyProcessRegexes });
   }
@@ -937,6 +1007,12 @@ export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<strin
   if (aiSuiteProxyEnabled) {
     pushProxiedDns({ domain_suffix: AI_SUITE_FORCE_PROXY_DOMAINS });
   }
+  if (adBlockEnabled) {
+    dnsRules.push(createAdBlockRejectRule());
+  }
+
+  pushProxiedDns({ clash_mode: "global" });
+
   dnsRules.push({
     rule_set: "geosite-cn",
     server: "dns-direct",
@@ -964,7 +1040,7 @@ export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<strin
     });
   }
 
-  // 路由规则合成：30ms 本机极速嗅探 + 回环死锁保护 + 强制直连超越全局代理 + 国内/海外精准分流
+  // 路由规则合成：30ms 本机极速嗅探 + 回环死锁保护 + 强制直连超越全局代理 + 白名单优先于去广告 + 国内/海外精准分流
   const routeRules: Record<string, unknown>[] = [
     {
       action: "sniff",
@@ -1040,21 +1116,7 @@ export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<strin
     outbound: "direct",
   });
 
-  // 全局代理模式（已保护回环、局域网与用户强制直连白名单）
-  if (input.tunMode) {
-    routeRules.push({
-      clash_mode: "global",
-      protocol: "quic",
-      port: 443,
-      action: "reject",
-    });
-  }
-  routeRules.push({
-    clash_mode: "global",
-    outbound: "proxy",
-  });
-
-  // 用户自定义：强制代理（含 TUN 下对应流量的 QUIC 防套娃拦截）
+  // 用户自定义：强制代理（置于去广告与全局代理之上，确保白名单与防套娃拦截稳定生效）
   if (forceProxyProcessRegexes.length > 0) {
     if (input.tunMode) {
       routeRules.push({
@@ -1084,7 +1146,7 @@ export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<strin
     });
   }
 
-  // 内置 AI 核心服务域名优先走代理（位于 geosite-cn 之上，防止带 @cn 标记的认证/CDN 掉登录）
+  // 内置 AI 核心服务域名优先走代理（位于去广告与 geosite-cn 之上，防止误杀或被 @cn 标记误判直连掉登录）
   if (aiSuiteProxyEnabled) {
     if (input.tunMode) {
       routeRules.push({
@@ -1099,6 +1161,25 @@ export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<strin
       outbound: "proxy",
     });
   }
+
+  // 去广告与防追踪（默认开启）：秋风与 DustinWin anti-AD 取并集后毫秒级 reject；受安全白名单与用户黑白名单保护，且在全局直连下自动绕过
+  if (adBlockEnabled) {
+    routeRules.push(createAdBlockRejectRule());
+  }
+
+  // 全局代理模式（已保护回环、局域网、用户强制直连/强制代理白名单与安全去广告拦截）
+  if (input.tunMode) {
+    routeRules.push({
+      clash_mode: "global",
+      protocol: "quic",
+      port: 443,
+      action: "reject",
+    });
+  }
+  routeRules.push({
+    clash_mode: "global",
+    outbound: "proxy",
+  });
 
   // 五级极速精准分流流水线：
   // 1) 国内主流域名内存直中 -> 0ms 直连（保留国内 B 站/抖音完整 HTTP/3 QUIC）
@@ -1156,7 +1237,7 @@ export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<strin
       ? {
           action: "resolve",
           server: dnsLeakProtection ? "dns-remote" : "dns-direct",
-          strategy: "prefer_ipv4",
+          strategy: "ipv4_only",
           disable_cache: true,
         }
       : { action: "resolve" },
@@ -1226,7 +1307,7 @@ export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<strin
       ],
       rules: dnsRules,
       final: "dns-remote",
-      strategy: "prefer_ipv4",
+      strategy: input.tunMode ? "ipv4_only" : "prefer_ipv4",
       optimistic: true,
     },
     inbounds,
@@ -1268,6 +1349,16 @@ export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<strin
           download_detour: "proxy",
           update_interval: "3d",
         },
+        ...(adBlockEnabled
+          ? ADBLOCK_RULE_SETS.map((ruleSet) => ({
+              type: "remote",
+              tag: ruleSet.tag,
+              format: ruleSet.format,
+              url: ruleSet.url,
+              download_detour: "proxy",
+              update_interval: "3d",
+            }))
+          : []),
       ],
       final: "proxy",
     },

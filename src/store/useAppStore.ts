@@ -97,6 +97,7 @@ export interface PersistedAppState {
   aiSuiteProxyEnabled: boolean;
   dnsLeakProtection: boolean;
   fakeIpEnabled: boolean;
+  adBlockEnabled: boolean;
   theme: ThemeMode;
   terminalShell: "powershell" | "cmd";
   /** 未声明带宽的 HY2 节点使用的默认下行 Mbps；0 = BBR */
@@ -128,6 +129,7 @@ const PERSISTED_KEYS: (keyof PersistedAppState)[] = [
   "aiSuiteProxyEnabled",
   "dnsLeakProtection",
   "fakeIpEnabled",
+  "adBlockEnabled",
   "theme",
   "terminalShell",
   "brutalDownMbps",
@@ -155,6 +157,7 @@ interface EffectiveRuntimeSnapshot {
   aiSuiteProxyEnabled: boolean;
   dnsLeakProtection: boolean;
   fakeIpEnabled: boolean;
+  adBlockEnabled: boolean;
   brutalDownMbps: number;
   brutalUpMbps: number;
 }
@@ -208,6 +211,7 @@ export interface AppStoreDependencies {
     tunMode: boolean;
     routingMode: RoutingMode;
     activeNode?: string;
+    selectedOutboundTag?: string | null;
     terminalShell?: "powershell" | "cmd";
   }) => Promise<void>;
   fetchSubscriptionText?: (
@@ -317,6 +321,7 @@ export interface AppState extends PersistedAppState {
   setDnsLeakProtection: (val: boolean) => Promise<void>;
   setFakeIpEnabled: (val: boolean) => Promise<void>;
   refreshStaleSubscriptions: () => Promise<void>;
+  setAdBlockEnabled: (val: boolean) => Promise<void>;
   setSystemEnvBackup: (backup: SystemEnvBackup | null) => void;
   setAutoRestoreConnect: (val: boolean) => void;
   setAutoRefreshSubs: (val: boolean) => void;
@@ -469,6 +474,9 @@ export function migratePersistedState(
   if (typeof raw.fakeIpEnabled === "boolean") {
     migrated.fakeIpEnabled = raw.fakeIpEnabled;
   }
+  if (typeof raw.adBlockEnabled === "boolean") {
+    migrated.adBlockEnabled = raw.adBlockEnabled;
+  }
   if (raw.theme === "system" || raw.theme === "light" || raw.theme === "dark") {
     migrated.theme = raw.theme;
   }
@@ -571,6 +579,7 @@ export function extractPersistedAppState(state: AppState): PersistedAppState {
     aiSuiteProxyEnabled: state.aiSuiteProxyEnabled,
     dnsLeakProtection: state.dnsLeakProtection,
     fakeIpEnabled: state.fakeIpEnabled,
+    adBlockEnabled: state.adBlockEnabled,
     theme: state.theme,
     terminalShell: state.terminalShell,
     brutalDownMbps: state.brutalDownMbps,
@@ -628,6 +637,7 @@ function captureEffectiveSnapshot(state: AppState): EffectiveRuntimeSnapshot {
     aiSuiteProxyEnabled: state.aiSuiteProxyEnabled,
     dnsLeakProtection: state.dnsLeakProtection,
     fakeIpEnabled: state.fakeIpEnabled,
+    adBlockEnabled: state.adBlockEnabled,
     brutalDownMbps: state.brutalDownMbps,
     brutalUpMbps: state.brutalUpMbps,
   };
@@ -914,12 +924,18 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
             ? "direct"
             : (displayMap.get(s.selectedOutbound) ?? "auto");
 
+      const selectedOutboundTag = resolveSelectedOutboundTag(
+        s.nodes,
+        s.selectedOutbound,
+      );
+
       void resolveDeps.syncTrayState({
         connected: s.connected,
         sysProxy: s.connected && s.sysProxy,
         tunMode: s.connected && s.tunMode,
         routingMode: s.routingMode,
         activeNode: displayNode,
+        selectedOutboundTag,
         terminalShell: s.terminalShell,
       });
     };
@@ -1055,6 +1071,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
         aiSuiteProxyEnabled: state.aiSuiteProxyEnabled,
         dnsLeakProtection: state.dnsLeakProtection,
         fakeIpEnabled: state.fakeIpEnabled,
+        adBlockEnabled: state.adBlockEnabled,
         brutalDownMbps: brutalDown,
         brutalUpMbps: brutalUp,
         clashApiSecret,
@@ -1070,9 +1087,15 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
             ? "direct"
             : (displayMap.get(validSelection) ?? "auto");
 
+      const selectedOutboundTag = resolveSelectedOutboundTag(
+        normalizedNodes,
+        validSelection,
+      );
+
       return {
         normalizedNodes,
         validSelection,
+        selectedOutboundTag,
         configJson: JSON.stringify(configObj, null, 2),
         activeNodeDisplay,
       };
@@ -1091,6 +1114,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
         tunMode: snap.tunMode,
         dnsLeakProtection: snap.dnsLeakProtection,
         fakeIpEnabled: snap.fakeIpEnabled,
+        adBlockEnabled: snap.adBlockEnabled,
         brutalDownMbps: snap.brutalDownMbps,
         brutalUpMbps: snap.brutalUpMbps,
         ...(includeRulesText
@@ -1354,6 +1378,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
       aiSuiteProxyEnabled: true,
       dnsLeakProtection: true,
       fakeIpEnabled: false,
+      adBlockEnabled: true,
       theme: "system",
       terminalShell: "powershell",
       brutalDownMbps: 0,
@@ -1729,6 +1754,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
               tunMode: current.tunMode,
               routingMode: current.routingMode,
               activeNode: payload.activeNodeDisplay,
+              selectedOutboundTag: payload.selectedOutboundTag,
               allowRollback: false,
             });
 
@@ -1845,8 +1871,13 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
         set({ connecting: true });
 
         try {
-          const { normalizedNodes, validSelection, configJson, activeNodeDisplay } =
-            buildConfigPayload(s);
+          const {
+            normalizedNodes,
+            validSelection,
+            selectedOutboundTag,
+            configJson,
+            activeNodeDisplay,
+          } = buildConfigPayload(s);
 
           const res = await resolveDeps.applyLayNetCoreConfig({
             configJson,
@@ -1854,6 +1885,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
             tunMode: s.tunMode,
             routingMode: s.routingMode,
             activeNode: activeNodeDisplay,
+            selectedOutboundTag,
             allowRollback,
           });
 
@@ -2093,24 +2125,31 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
 
       setRoutingMode: async (mode) => {
         const prev = get().routingMode;
-        if (prev === mode) return;
-        set({ routingMode: mode });
-        if (get().connected) {
+        const connected = get().connected;
+        if (!connected && prev === mode) return;
+        if (prev !== mode) {
+          set({ routingMode: mode });
+        }
+        if (connected) {
           try {
             await resolveDeps.patchClashRoutingMode(mode);
             if (lastEffectiveSnapshot) {
               lastEffectiveSnapshot.routingMode = mode;
             }
             syncTray();
-            const label =
-              mode === "rule"
-                ? "规则分流 (Rule)"
-                : mode === "global"
-                  ? "全局代理 (Global)"
-                  : "全局直连 (Direct)";
-            get().pushToast("success", `已无感切换至 ${label}`);
+            if (prev !== mode) {
+              const label =
+                mode === "rule"
+                  ? "规则分流 (Rule)"
+                  : mode === "global"
+                    ? "全局代理 (Global)"
+                    : "全局直连 (Direct)";
+              get().pushToast("success", `已无感切换至 ${label}`);
+            }
           } catch (err) {
-            set({ routingMode: prev });
+            if (prev !== mode) {
+              set({ routingMode: prev });
+            }
             const msg = err instanceof Error ? err.message : String(err);
             get().pushToast("error", msg);
           }
@@ -2662,6 +2701,27 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
           get().pushToast(
             "success",
             val ? "DNS 防泄露已开启，连接时生效" : "DNS 防泄露已关闭",
+          );
+        }
+      },
+
+      setAdBlockEnabled: async (val) => {
+        if (get().adBlockEnabled === val) return;
+        set({ adBlockEnabled: val });
+        if (get().connected) {
+          const status = await get().reloadCoreConfig(true);
+          if (status === "applied") {
+            get().pushToast(
+              "success",
+              val
+                ? "去广告防追踪已开启（秋风 + DustinWin 双规则）"
+                : "去广告防追踪已关闭",
+            );
+          }
+        } else {
+          get().pushToast(
+            "success",
+            val ? "去广告防追踪已开启，连接时生效" : "去广告防追踪已关闭",
           );
         }
       },

@@ -168,6 +168,7 @@ export interface CoreApplyRequest {
   tunMode: boolean;
   routingMode: RoutingMode;
   activeNode?: string | null;
+  selectedOutboundTag?: string | null;
   allowRollback: boolean;
 }
 

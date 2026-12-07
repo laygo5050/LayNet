@@ -116,6 +116,7 @@ export async function syncTrayState(payload: {
   tunMode: boolean;
   routingMode: RoutingMode;
   activeNode?: string;
+  selectedOutboundTag?: string | null;
   terminalShell?: "powershell" | "cmd";
 }): Promise<void> {
   if (!isTauriRuntime()) return;

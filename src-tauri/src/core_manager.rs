@@ -67,6 +67,8 @@ pub struct CoreApplyRequest {
     pub tun_mode: bool,
     pub routing_mode: String,
     pub active_node: Option<String>,
+    #[serde(default)]
+    pub selected_outbound_tag: Option<String>,
     pub allow_rollback: bool,
 }
 
@@ -144,6 +146,7 @@ struct CommittedSession {
     tun_mode: bool,
     routing_mode: String,
     active_node: Option<String>,
+    selected_outbound_tag: Option<String>,
     endpoints: ProbeEndpoints,
 }
 
@@ -181,6 +184,15 @@ pub trait CoreDriver: Send + Sync {
     fn release_proxy_if_owned(&self, port: u16);
 
     fn sync_ui(&self, snapshot: &TraySyncPayload, unexpected_exit: Option<&CoreExitEvent>);
+
+    fn sync_runtime_state(
+        &self,
+        _endpoints: &ProbeEndpoints,
+        _routing_mode: &str,
+        _proxy_outbound: Option<&str>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
 
     fn on_tun_ready(&self) {}
 }
@@ -479,6 +491,104 @@ fn probe_clash_api_version(addr: SocketAddr, secret: &str) -> bool {
     head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200")
 }
 
+fn normalize_routing_mode(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "global" => "global",
+        "direct" => "direct",
+        _ => "rule",
+    }
+}
+
+/// 从生成配置解析 `proxy` 选择组的目标出站 tag；优先使用 `preferred_tag`，无效时回退 `default`。
+pub fn resolve_target_proxy_outbound(
+    config_json: &str,
+    preferred_tag: Option<&str>,
+) -> Option<String> {
+    let val: serde_json::Value = serde_json::from_str(config_json).ok()?;
+    let outbounds = val.get("outbounds")?.as_array()?;
+    let selector = outbounds.iter().find(|item| {
+        item.get("type").and_then(|v| v.as_str()) == Some("selector")
+            && item.get("tag").and_then(|v| v.as_str()) == Some("proxy")
+    })?;
+    let candidates: Vec<&str> = selector
+        .get("outbounds")?
+        .as_array()?
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+
+    if let Some(tag) = preferred_tag.map(str::trim).filter(|t| !t.is_empty()) {
+        if candidates.contains(&tag) {
+            return Some(tag.to_string());
+        }
+    }
+
+    let default_tag = selector.get("default").and_then(|v| v.as_str())?.trim();
+    if !default_tag.is_empty() && candidates.contains(&default_tag) {
+        return Some(default_tag.to_string());
+    }
+    None
+}
+
+fn send_clash_json_request(
+    endpoints: &ProbeEndpoints,
+    method: &str,
+    path: &str,
+    body: &str,
+) -> Result<(), String> {
+    let auth = clash_authorization_header(&endpoints.clash_api_secret)
+        .map_err(|()| "Clash API secret 格式无效".to_string())?;
+    let addr = endpoints.clash_api_addr;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(600))
+        .map_err(|e| format!("连接 Clash API ({}) 失败: {}", addr, e))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(600)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(600)));
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("写入 Clash API 请求 ({method} {path}) 失败: {}", e))?;
+    let mut buf = [0u8; 256];
+    let n = stream
+        .read(&mut buf)
+        .map_err(|e| format!("读取 Clash API 响应 ({method} {path}) 失败: {}", e))?;
+    if n == 0 {
+        return Err(format!("Clash API ({method} {path}) 返回空响应"));
+    }
+    let resp = String::from_utf8_lossy(&buf[..n]);
+    let status_line = resp.lines().next().unwrap_or("").trim();
+    if status_line.starts_with("HTTP/1.1 20") || status_line.starts_with("HTTP/1.0 20") {
+        Ok(())
+    } else {
+        Err(format!("Clash API ({method} {path}) 返回错误: {status_line}"))
+    }
+}
+
+/// 强制同步 Clash API 当前分流模式，覆盖 `cache.db` 中可能残留的旧 `clash_mode`。
+pub fn patch_clash_routing_mode(endpoints: &ProbeEndpoints, mode: &str) -> Result<(), String> {
+    let trimmed = mode.trim();
+    if !matches!(trimmed, "rule" | "global" | "direct") {
+        return Err(format!("不支持的分流模式: {}", mode));
+    }
+    let body = format!("{{\"mode\":\"{}\"}}", trimmed);
+    send_clash_json_request(endpoints, "PATCH", "/configs", &body)
+}
+
+/// 强制同步 `proxy` 选择组当前出站节点，覆盖 `cache.db` 中可能残留的旧 `selected`。
+pub fn select_clash_proxy_outbound(
+    endpoints: &ProbeEndpoints,
+    outbound_tag: &str,
+) -> Result<(), String> {
+    let trimmed = outbound_tag.trim();
+    if trimmed.is_empty() {
+        return Err("目标出站节点 tag 不能为空".to_string());
+    }
+    let body = serde_json::json!({ "name": trimmed }).to_string();
+    send_clash_json_request(endpoints, "PUT", "/proxies/proxy", &body)
+}
+
 #[cfg(windows)]
 #[repr(C)]
 struct UnicodeString {
@@ -718,7 +828,9 @@ impl CoreDriver for TauriCoreDriver {
 
         let check_output = tauri::async_runtime::block_on(async move {
             sidecar
-                .args(["check", "-c", &config_str, "-D", &runtime_str])
+                .args([
+                    "check", "-c", &config_str, "-D", &runtime_str, "--disable-color",
+                ])
                 .current_dir(runtime_dir)
                 .env("PATH", &path_env)
                 .output()
@@ -766,7 +878,7 @@ impl CoreDriver for TauriCoreDriver {
             .shell()
             .sidecar("laynet-core")
             .map_err(|e| format!("创建 laynet-core sidecar 失败: {}", e))?
-            .args(["run", "-c", &config_str, "-D", &runtime_str])
+            .args(["run", "-c", &config_str, "-D", &runtime_str, "--disable-color"])
             .current_dir(runtime_dir)
             .env("PATH", &path_env)
             .env("GOMEMLIMIT", CORE_GO_MEM_LIMIT)
@@ -838,6 +950,19 @@ impl CoreDriver for TauriCoreDriver {
                 let _ = self.app.emit("core-exited", exit.reason.clone());
             }
         }
+    }
+
+    fn sync_runtime_state(
+        &self,
+        endpoints: &ProbeEndpoints,
+        routing_mode: &str,
+        proxy_outbound: Option<&str>,
+    ) -> Result<(), String> {
+        patch_clash_routing_mode(endpoints, routing_mode)?;
+        if let Some(tag) = proxy_outbound {
+            select_clash_proxy_outbound(endpoints, tag)?;
+        }
+        Ok(())
     }
 
     fn on_tun_ready(&self) {
@@ -1047,6 +1172,9 @@ impl CoreManager {
             if payload.terminal_shell.is_none() {
                 payload.terminal_shell = guard.snapshot.terminal_shell.clone();
             }
+            if payload.selected_outbound_tag.is_none() {
+                payload.selected_outbound_tag = guard.snapshot.selected_outbound_tag.clone();
+            }
             guard.snapshot = payload.clone();
             if let Some(ref mut committed) = guard.last_committed {
                 if actual_running {
@@ -1054,6 +1182,7 @@ impl CoreManager {
                     committed.tun_mode = payload.tun_mode;
                     committed.routing_mode = payload.routing_mode.clone();
                     committed.active_node = payload.active_node.clone();
+                    committed.selected_outbound_tag = payload.selected_outbound_tag.clone();
                 }
             }
             guard.state_epoch += 1;
@@ -1559,12 +1688,43 @@ impl CoreManager {
             return aborted;
         }
 
+        let normalized_mode = normalize_routing_mode(&req.routing_mode).to_string();
+        let target_outbound =
+            resolve_target_proxy_outbound(&req.config_json, req.selected_outbound_tag.as_deref());
+
+        let cand_attempt = match cand_attempt {
+            Ok((run_id, pid)) => {
+                let sync_drv = driver.clone();
+                let sync_ep = endpoints.clone();
+                let sync_mode = normalized_mode.clone();
+                let sync_outbound = target_outbound.clone();
+                let sync_res = tauri::async_runtime::spawn_blocking(move || {
+                    sync_drv.sync_runtime_state(&sync_ep, &sync_mode, sync_outbound.as_deref())
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("状态同步任务异常: {}", e)));
+
+                if let Some(aborted) = self.check_aborted(my_intent) {
+                    let _ = fs::remove_file(&cand_path);
+                    self.cleanup_on_cancelled_switch(runtime_dir, &driver, my_intent);
+                    return aborted;
+                }
+
+                match sync_res {
+                    Ok(()) => Ok((run_id, pid)),
+                    Err(err) => Err(("readiness".to_string(), format!("[状态同步失败] {}", err))),
+                }
+            }
+            Err(err) => Err(err),
+        };
+
         let committed = CommittedSession {
             config_json: req.config_json.clone(),
             sys_proxy: req.sys_proxy,
             tun_mode: req.tun_mode,
-            routing_mode: req.routing_mode.clone(),
+            routing_mode: normalized_mode,
             active_node: req.active_node.clone(),
+            selected_outbound_tag: target_outbound.or_else(|| req.selected_outbound_tag.clone()),
             endpoints,
         };
 
@@ -1679,6 +1839,7 @@ impl CoreManager {
             tun_mode: committed.tun_mode,
             routing_mode: committed.routing_mode.clone(),
             active_node: committed.active_node.clone(),
+            selected_outbound_tag: committed.selected_outbound_tag.clone(),
             terminal_shell: prev_shell,
         };
         session.snapshot = snapshot.clone();
@@ -1722,6 +1883,33 @@ impl CoreManager {
                     )
                     .await,
                 Err(error) => Err(("rollback".to_string(), format!("写入回滚配置失败: {}", error))),
+            };
+            let rollback = match rollback {
+                Ok((run_id, pid)) => {
+                    let prev_mode = normalize_routing_mode(&prev.routing_mode).to_string();
+                    let prev_outbound = resolve_target_proxy_outbound(
+                        &prev.config_json,
+                        prev.selected_outbound_tag.as_deref(),
+                    );
+                    let sync_drv = driver.clone();
+                    let sync_ep = prev.endpoints.clone();
+                    let sync_res = tauri::async_runtime::spawn_blocking(move || {
+                        sync_drv.sync_runtime_state(
+                            &sync_ep,
+                            &prev_mode,
+                            prev_outbound.as_deref(),
+                        )
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(format!("回滚状态同步任务异常: {}", e)));
+                    match sync_res {
+                        Ok(()) => Ok((run_id, pid)),
+                        Err(err) => {
+                            Err(("rollback".to_string(), format!("[回滚状态同步失败] {}", err)))
+                        }
+                    }
+                }
+                Err(err) => Err(err),
             };
             let preserve_sys_proxy = prev.sys_proxy;
             let rollback = rollback.and_then(|(run_id, pid)| {
@@ -1866,6 +2054,7 @@ impl CoreManager {
                 tun_mode: guard.snapshot.tun_mode,
                 routing_mode: guard.snapshot.routing_mode.clone(),
                 active_node: guard.snapshot.active_node.clone(),
+                selected_outbound_tag: guard.snapshot.selected_outbound_tag.clone(),
                 endpoints,
             });
         }
@@ -2189,6 +2378,9 @@ mod tests {
         proxy_apply_log: Vec<(bool, u16)>,
         proxy_apply_error: Option<String>,
         proxy_release_calls: usize,
+        runtime_syncs: Vec<(String, Option<String>)>,
+        sync_results: VecDeque<Result<(), String>>,
+        event_log: Vec<String>,
         ui_syncs: Vec<TraySyncPayload>,
         exit_events: Vec<CoreExitEvent>,
         exit_callbacks: Vec<(u64, ExitCallback, Arc<AtomicBool>)>,
@@ -2215,6 +2407,9 @@ mod tests {
                     proxy_apply_log: Vec::new(),
                     proxy_apply_error: None,
                     proxy_release_calls: 0,
+                    runtime_syncs: Vec::new(),
+                    sync_results: VecDeque::new(),
+                    event_log: Vec::new(),
                     ui_syncs: Vec::new(),
                     exit_events: Vec::new(),
                     exit_callbacks: Vec::new(),
@@ -2324,6 +2519,7 @@ mod tests {
 
         fn apply_proxy(&self, enable: bool, port: u16) -> Result<(), String> {
             let mut g = self.state.lock().unwrap();
+            g.event_log.push(format!("proxy:{}:{}", enable, port));
             g.proxy_apply_log.push((enable, port));
             if let Some(error) = g.proxy_apply_error.take() {
                 return Err(error);
@@ -2351,6 +2547,26 @@ mod tests {
             if let Some(ev) = unexpected_exit {
                 g.exit_events.push(ev.clone());
             }
+        }
+
+        fn sync_runtime_state(
+            &self,
+            _endpoints: &ProbeEndpoints,
+            routing_mode: &str,
+            proxy_outbound: Option<&str>,
+        ) -> Result<(), String> {
+            let mut g = self.state.lock().unwrap();
+            g.event_log.push(format!(
+                "sync:{}:{}",
+                routing_mode,
+                proxy_outbound.unwrap_or("")
+            ));
+            g.runtime_syncs
+                .push((routing_mode.to_string(), proxy_outbound.map(str::to_string)));
+            if let Some(res) = g.sync_results.pop_front() {
+                return res;
+            }
+            Ok(())
         }
     }
 
@@ -2391,6 +2607,7 @@ mod tests {
             tun_mode: !sys_proxy,
             routing_mode: "rule".to_string(),
             active_node: Some(tag.to_string()),
+            selected_outbound_tag: None,
             allow_rollback,
         }
     }
@@ -2937,6 +3154,208 @@ mod tests {
         assert!(!mgr.is_running());
         assert!(!driver.state.lock().unwrap().proxy_enabled);
         assert!(saved_config_if_current(&dir).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_target_proxy_outbound_prefers_valid_tag_and_falls_back_to_default() {
+        let cfg = r#"{
+            "outbounds": [
+                {
+                    "type": "selector",
+                    "tag": "proxy",
+                    "outbounds": ["auto", "node-1", "node-2", "direct"],
+                    "default": "auto"
+                }
+            ]
+        }"#;
+
+        assert_eq!(
+            resolve_target_proxy_outbound(cfg, Some("node-2")).as_deref(),
+            Some("node-2")
+        );
+        assert_eq!(
+            resolve_target_proxy_outbound(cfg, Some("missing-node")).as_deref(),
+            Some("auto")
+        );
+        assert_eq!(
+            resolve_target_proxy_outbound(cfg, None).as_deref(),
+            Some("auto")
+        );
+        assert_eq!(
+            resolve_target_proxy_outbound(r#"{"outbounds":[]}"#, Some("node-1")),
+            None
+        );
+    }
+
+    #[test]
+    fn clash_http_helpers_send_expected_mode_and_outbound_requests() {
+        use std::net::TcpListener;
+
+        fn spawn_one_shot_server(status_line: &'static str) -> (SocketAddr, std::thread::JoinHandle<String>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 512];
+                loop {
+                    let n = stream.read(&mut chunk).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&buf[..hdr_end]);
+                        let content_len = headers
+                            .lines()
+                            .find_map(|line| {
+                                let (k, v) = line.split_once(':')?;
+                                if k.trim().eq_ignore_ascii_case("Content-Length") {
+                                    v.trim().parse::<usize>().ok()
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0);
+                        if buf.len() >= hdr_end + 4 + content_len {
+                            break;
+                        }
+                    }
+                }
+                let resp = format!("{status_line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = stream.write_all(resp.as_bytes());
+                String::from_utf8_lossy(&buf).to_string()
+            });
+            (addr, handle)
+        }
+
+        let (addr1, h1) = spawn_one_shot_server("HTTP/1.1 204 No Content");
+        let ep1 = ProbeEndpoints {
+            clash_api_addr: addr1,
+            mixed_addr: None,
+            clash_api_secret: "abcdef0123456789".to_string(),
+        };
+        patch_clash_routing_mode(&ep1, "rule").unwrap();
+        let req1 = h1.join().unwrap();
+        assert!(req1.starts_with("PATCH /configs HTTP/1.1\r\n"));
+        assert!(req1.contains("Authorization: Bearer abcdef0123456789\r\n"));
+        assert!(req1.ends_with("\r\n\r\n{\"mode\":\"rule\"}"));
+
+        let (addr2, h2) = spawn_one_shot_server("HTTP/1.1 204 No Content");
+        let ep2 = ProbeEndpoints {
+            clash_api_addr: addr2,
+            mixed_addr: None,
+            clash_api_secret: "abcdef0123456789".to_string(),
+        };
+        select_clash_proxy_outbound(&ep2, "node-1").unwrap();
+        let req2 = h2.join().unwrap();
+        assert!(req2.starts_with("PUT /proxies/proxy HTTP/1.1\r\n"));
+        assert!(req2.contains("Authorization: Bearer abcdef0123456789\r\n"));
+        assert!(req2.ends_with("\r\n\r\n{\"name\":\"node-1\"}"));
+
+        assert!(patch_clash_routing_mode(&ep1, "invalid-mode").is_err());
+
+        let (addr3, h3) = spawn_one_shot_server("HTTP/1.1 500 Internal Server Error");
+        let ep3 = ProbeEndpoints {
+            clash_api_addr: addr3,
+            mixed_addr: None,
+            clash_api_secret: String::new(),
+        };
+        assert!(patch_clash_routing_mode(&ep3, "global").is_err());
+        let _ = h3.join().unwrap();
+    }
+
+    #[test]
+    fn apply_and_rollback_sync_runtime_mode_and_outbound_before_enabling_proxy() {
+        let dir = temp_runtime_dir("runtime-sync-order");
+        let mgr = CoreManager::default();
+        let driver = Arc::new(FakeDriver::new(false, ""));
+
+        let make_cfg = |marker: &str, default_out: &str| {
+            format!(
+                "{{\"inbounds\":[{{\"type\":\"mixed\",\"tag\":\"mixed-in\",\"listen\":\"127.0.0.1\",\"listen_port\":7890}}],\"outbounds\":[{{\"type\":\"selector\",\"tag\":\"proxy\",\"outbounds\":[\"auto\",\"node-1\",\"node-2\",\"direct\"],\"default\":\"{}\"}}],\"experimental\":{{\"clash_api\":{{\"external_controller\":\"127.0.0.1:9090\"}}}},\"_marker\":\"{}\"}}",
+                default_out, marker
+            )
+        };
+
+        let first_res = tauri::async_runtime::block_on(mgr.apply_config_with_driver(
+            &dir,
+            driver.clone(),
+            CoreApplyRequest {
+                config_json: make_cfg("first", "auto"),
+                sys_proxy: true,
+                tun_mode: false,
+                routing_mode: "global".to_string(),
+                active_node: Some("Node 1".to_string()),
+                selected_outbound_tag: Some("node-1".to_string()),
+                allow_rollback: false,
+            },
+            None,
+        ));
+        assert_eq!(first_res.status, "applied");
+
+        {
+            let state = driver.state.lock().unwrap();
+            assert_eq!(
+                state.runtime_syncs,
+                vec![("global".to_string(), Some("node-1".to_string()))]
+            );
+            assert_eq!(
+                state.event_log,
+                vec![
+                    "sync:global:node-1".to_string(),
+                    "proxy:true:7890".to_string()
+                ]
+            );
+        }
+
+        // Reload where candidate sync fails -> must roll back and re-sync previous mode & outbound
+        {
+            let mut state = driver.state.lock().unwrap();
+            state.runtime_syncs.clear();
+            state.event_log.clear();
+            state.proxy_apply_log.clear();
+            state.sync_results.push_back(Err("candidate Clash API error".to_string()));
+            state.sync_results.push_back(Ok(()));
+        }
+
+        let reload_res = tauri::async_runtime::block_on(mgr.apply_config_with_driver(
+            &dir,
+            driver.clone(),
+            CoreApplyRequest {
+                config_json: make_cfg("second", "node-2"),
+                sys_proxy: true,
+                tun_mode: false,
+                routing_mode: "rule".to_string(),
+                active_node: Some("Node 2".to_string()),
+                selected_outbound_tag: Some("node-2".to_string()),
+                allow_rollback: true,
+            },
+            None,
+        ));
+        assert_eq!(reload_res.status, "rolled_back");
+        assert_eq!(reload_res.failure_stage.as_deref(), Some("readiness"));
+        assert!(mgr.is_running());
+
+        let state = driver.state.lock().unwrap();
+        assert_eq!(
+            state.runtime_syncs,
+            vec![
+                ("rule".to_string(), Some("node-2".to_string())),
+                ("global".to_string(), Some("node-1".to_string())),
+            ]
+        );
+        assert_eq!(
+            state.event_log,
+            vec![
+                "sync:rule:node-2".to_string(),
+                "sync:global:node-1".to_string(),
+                "proxy:true:7890".to_string(),
+            ]
+        );
+        drop(state);
         let _ = fs::remove_dir_all(&dir);
     }
 }

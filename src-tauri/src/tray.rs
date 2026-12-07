@@ -1,7 +1,4 @@
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tauri::{
@@ -13,7 +10,7 @@ use tauri::{
 use tauri_plugin_clipboard_manager::ClipboardExt;
 
 use crate::{
-    core_manager::{clash_authorization_header, CoreApplyRequest, CoreManager, StopReason},
+    core_manager::{patch_clash_routing_mode, CoreApplyRequest, CoreManager, StopReason},
     proxy::force_disable_system_proxy,
 };
 
@@ -31,6 +28,8 @@ pub struct TraySyncPayload {
     pub routing_mode: String,
     pub active_node: Option<String>,
     #[serde(default)]
+    pub selected_outbound_tag: Option<String>,
+    #[serde(default)]
     pub terminal_shell: Option<String>,
 }
 
@@ -42,6 +41,7 @@ impl Default for TraySyncPayload {
             tun_mode: false,
             routing_mode: "rule".to_string(),
             active_node: None,
+            selected_outbound_tag: None,
             terminal_shell: None,
         }
     }
@@ -120,31 +120,7 @@ fn patch_clash_mode_headless(app: &AppHandle, mode: &str) -> bool {
     let Some(endpoints) = app.state::<CoreManager>().current_clash_probe() else {
         return false;
     };
-    let Ok(auth) = clash_authorization_header(&endpoints.clash_api_secret) else {
-        return false;
-    };
-    let addr = endpoints.clash_api_addr;
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(600)) else {
-        return false;
-    };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(600)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(600)));
-    let body = format!("{{\"mode\":\"{}\"}}", mode);
-    let req = format!(
-        "PATCH /configs HTTP/1.1\r\nHost: {}\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        addr, auth, body.len(), body
-    );
-    if stream.write_all(req.as_bytes()).is_err() {
-        return false;
-    }
-    let mut buf = [0u8; 128];
-    match stream.read(&mut buf) {
-        Ok(n) if n > 0 => {
-            let resp = String::from_utf8_lossy(&buf[..n]);
-            resp.starts_with("HTTP/1.1 20") || resp.starts_with("HTTP/1.0 20")
-        }
-        _ => false,
-    }
+    patch_clash_routing_mode(&endpoints, mode).is_ok()
 }
 
 fn build_tray_menu(
@@ -281,6 +257,7 @@ fn handle_tray_action(app: &AppHandle, action: &str) {
                         tun_mode: snap.tun_mode,
                         routing_mode: snap.routing_mode,
                         active_node: snap.active_node,
+                        selected_outbound_tag: snap.selected_outbound_tag,
                         allow_rollback: false,
                     };
                     match core.apply_config(&app_clone, req).await {

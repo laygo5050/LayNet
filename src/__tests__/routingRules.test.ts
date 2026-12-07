@@ -5,6 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
+  ADBLOCK_RULE_SETS,
+  ADBLOCK_SAFE_ALLOWLIST_DOMAINS,
   AI_SUITE_FORCE_PROXY_DOMAINS,
   AI_SUITE_FORCE_PROXY_PROCESSES,
   buildProcessPathRegexes,
@@ -133,21 +135,60 @@ test("buildSingBoxConfig wires five-stage pipeline, hosts/local DNS, 500ms cn-pr
   assert.equal(route.rules[0]?.action, "sniff");
   assert.equal(route.rules[0]?.timeout, "30ms");
 
-  // DNS rules: hosts-check -> forceDirect (including process regex) -> global -> forceProxy -> AI domains -> geosite-cn -> !cn -> AI process -> 500ms cn-probe
+  const isAdBlockRule = (r: Record<string, unknown>) =>
+    r.type === "logical" &&
+    r.mode === "and" &&
+    r.action === "reject" &&
+    Array.isArray(r.rules) &&
+    r.rules.some(
+      (sub) =>
+        typeof sub === "object" &&
+        sub !== null &&
+        Array.isArray((sub as Record<string, unknown>).rule_set) &&
+        ADBLOCK_RULE_SETS.every((ruleSet) =>
+          ((sub as Record<string, unknown>).rule_set as string[]).includes(ruleSet.tag),
+        ),
+    ) &&
+    r.rules.some(
+      (sub) =>
+        typeof sub === "object" &&
+        sub !== null &&
+        (sub as Record<string, unknown>).invert === true &&
+        Array.isArray((sub as Record<string, unknown>).domain_suffix) &&
+        ((sub as Record<string, unknown>).domain_suffix as string[]).includes(
+          ADBLOCK_SAFE_ALLOWLIST_DOMAINS[0]!,
+        ),
+    );
+
+  // DNS rules: hosts-check -> direct mode -> forceDirect -> forceProxy -> AI domains -> adblock reject -> global -> geosite-cn -> !cn -> AI process -> 500ms cn-probe
   assert.equal(dns.rules[0]?.action, "evaluate");
   assert.equal(dns.rules[0]?.server, "dns-hosts");
   assert.equal(dns.rules[1]?.match_response, "hosts-check");
   assert.equal(dns.rules[1]?.response_rcode, "NOERROR");
 
+  const dnsIdxDirectMode = dns.rules.findIndex((r) => r.clash_mode === "direct");
   const dnsIdxForceDirectProc = dns.rules.findIndex(
     (r) =>
       Array.isArray(r.process_path_regex) &&
       r.process_path_regex.some((p: string) => p.includes("WeChat")),
   );
+  const dnsIdxForceProxy = dns.rules.findIndex(
+    (r) => Array.isArray(r.domain_suffix) && r.domain_suffix.includes("custom-proxy.test"),
+  );
+  const dnsIdxAiDomain = dns.rules.findIndex(
+    (r) => Array.isArray(r.domain_suffix) && r.domain_suffix.includes("openai.com"),
+  );
+  const dnsIdxAdBlock = dns.rules.findIndex(isAdBlockRule);
   const dnsIdxGlobal = dns.rules.findIndex((r) => r.clash_mode === "global");
+  const dnsIdxGeositeCn = dns.rules.findIndex((r) => r.rule_set === "geosite-cn");
   const cnProbeIdxDefault = dns.rules.findIndex((r) => r.tag === "cn-probe");
-  assert.ok(dnsIdxForceDirectProc > 0);
-  assert.ok(dnsIdxForceDirectProc < dnsIdxGlobal);
+  assert.ok(dnsIdxDirectMode > 0);
+  assert.ok(dnsIdxForceDirectProc > dnsIdxDirectMode);
+  assert.ok(dnsIdxForceProxy > dnsIdxForceDirectProc);
+  assert.ok(dnsIdxAiDomain > dnsIdxForceProxy);
+  assert.ok(dnsIdxAdBlock > dnsIdxAiDomain);
+  assert.ok(dnsIdxGlobal > dnsIdxAdBlock);
+  assert.ok(dnsIdxGeositeCn > dnsIdxGlobal);
   assert.equal(cnProbeIdxDefault, -1);
 
   const cfgLeakProbe = buildSingBoxConfig({
@@ -169,7 +210,8 @@ test("buildSingBoxConfig wires five-stage pipeline, hosts/local DNS, 500ms cn-pr
   assert.equal(leakProbeDnsRules[cnProbeIdx + 1]?.match_response, "cn-probe");
   assert.equal(leakProbeDnsRules[cnProbeIdx + 1]?.rule_set, "geoip-cn");
 
-  // Route order: forceDirect -> forceProxy CIDR -> ip_is_private -> global -> forceProxy -> AI domains -> geosite-cn -> !cn -> geoip-cn -> AI processes -> bittorrent -> resolve -> post-resolve geoip-cn
+  // Route order: direct mode -> forceDirect -> forceProxy CIDR -> ip_is_private -> forceProxy -> AI domains -> adblock reject -> global -> geosite-cn -> !cn -> geoip-cn -> AI processes -> bittorrent -> resolve -> post-resolve geoip-cn
+  const idxDirectMode = route.rules.findIndex((r) => r.clash_mode === "direct");
   const idxForceDirect = route.rules.findIndex(
     (r) => Array.isArray(r.domain_suffix) && r.domain_suffix.includes("custom-direct.test"),
   );
@@ -177,14 +219,15 @@ test("buildSingBoxConfig wires five-stage pipeline, hosts/local DNS, 500ms cn-pr
     (r) => Array.isArray(r.ip_cidr) && r.ip_cidr.includes("10.20.0.0/16"),
   );
   const idxFirstPrivate = route.rules.findIndex((r) => r.ip_is_private === true);
-  const idxGlobalMode = route.rules.findIndex(
-    (r) => r.clash_mode === "global" && r.outbound === "proxy",
-  );
   const idxForceProxy = route.rules.findIndex(
     (r) => Array.isArray(r.domain_suffix) && r.domain_suffix.includes("custom-proxy.test"),
   );
   const idxAiDomain = route.rules.findIndex(
     (r) => Array.isArray(r.domain_suffix) && r.domain_suffix.includes("openai.com"),
+  );
+  const idxAdBlockReject = route.rules.findIndex(isAdBlockRule);
+  const idxGlobalMode = route.rules.findIndex(
+    (r) => r.clash_mode === "global" && r.outbound === "proxy",
   );
   const idxGeositeCn = route.rules.findIndex((r) => r.rule_set === "geosite-cn");
   const idxGeositeNotCn = route.rules.findIndex(
@@ -208,13 +251,14 @@ test("buildSingBoxConfig wires five-stage pipeline, hosts/local DNS, 500ms cn-pr
     (r, idx) => idx > idxTailResolve && r.rule_set === "geoip-cn",
   );
 
-  assert.ok(idxForceDirect > 0);
-  assert.ok(idxForceDirect < idxGlobalMode);
+  assert.ok(idxDirectMode > 0);
+  assert.ok(idxForceDirect > idxDirectMode);
   assert.ok(idxForceProxyCidr < idxFirstPrivate);
-  assert.ok(idxFirstPrivate < idxGlobalMode);
-  assert.ok(idxGlobalMode < idxForceProxy);
+  assert.ok(idxFirstPrivate < idxForceProxy);
   assert.ok(idxForceProxy < idxAiDomain);
-  assert.ok(idxAiDomain < idxGeositeCn);
+  assert.ok(idxAiDomain < idxAdBlockReject);
+  assert.ok(idxAdBlockReject < idxGlobalMode);
+  assert.ok(idxGlobalMode < idxGeositeCn);
   assert.ok(idxGeositeCn < idxGeositeNotCn);
   assert.ok(idxGeositeNotCn < idxPreResolveGeoipCn);
   assert.ok(idxPreResolveGeoipCn < idxAiProcess);
@@ -222,17 +266,28 @@ test("buildSingBoxConfig wires five-stage pipeline, hosts/local DNS, 500ms cn-pr
   assert.ok(idxBtDirect < idxTailResolve);
   assert.ok(idxTailResolve < idxPostResolveGeoip);
 
-  // Rule sets include geosite-private and explicit 3d update_interval
+  // Rule sets include geosite-private, both adblock sets (enabled by default), and explicit 3d update_interval
   assert.deepEqual(
     route.rule_set.map((rs) => rs.tag),
-    ["geosite-private", "geosite-cn", "geosite-geolocation-!cn", "geoip-cn"],
+    [
+      "geosite-private",
+      "geosite-cn",
+      "geosite-geolocation-!cn",
+      "geoip-cn",
+      ...ADBLOCK_RULE_SETS.map((ruleSet) => ruleSet.tag),
+    ],
   );
   for (const rs of route.rule_set) {
     assert.equal(rs.update_interval, "3d");
     assert.equal(rs.download_detour, "proxy");
   }
+  for (const expected of ADBLOCK_RULE_SETS) {
+    const adBlockRuleSet = route.rule_set.find((rs) => rs.tag === expected.tag);
+    assert.equal(adBlockRuleSet?.format, expected.format);
+    assert.equal(adBlockRuleSet?.url, expected.url);
+  }
 
-  // Disabling AI suite proxy removes both process and domain rules
+  // Disabling AI suite proxy and adblock removes both AI rules and both adblock rule sets
   const cfgDisabled = buildSingBoxConfig({
     nodes: [node],
     selectedOutbound: node.id,
@@ -241,8 +296,13 @@ test("buildSingBoxConfig wires five-stage pipeline, hosts/local DNS, 500ms cn-pr
     forceProxyText: "",
     forceDirectText: "",
     aiSuiteProxyEnabled: false,
+    adBlockEnabled: false,
   });
-  const disabledRouteRules = (cfgDisabled.route as { rules: Array<Record<string, unknown>> }).rules;
+  const disabledRoute = cfgDisabled.route as {
+    rules: Array<Record<string, unknown>>;
+    rule_set: Array<Record<string, unknown>>;
+  };
+  const disabledRouteRules = disabledRoute.rules;
   const disabledDnsRules = (cfgDisabled.dns as { rules: Array<Record<string, unknown>> }).rules;
   assert.equal(
     disabledRouteRules.some(
@@ -253,6 +313,14 @@ test("buildSingBoxConfig wires five-stage pipeline, hosts/local DNS, 500ms cn-pr
   assert.equal(
     disabledDnsRules.some(
       (r) => Array.isArray(r.domain_suffix) && r.domain_suffix.includes("openai.com"),
+    ),
+    false,
+  );
+  assert.equal(disabledRouteRules.some(isAdBlockRule), false);
+  assert.equal(disabledDnsRules.some(isAdBlockRule), false);
+  assert.equal(
+    disabledRoute.rule_set.some((rs) =>
+      ADBLOCK_RULE_SETS.some((ruleSet) => ruleSet.tag === rs.tag),
     ),
     false,
   );
@@ -271,7 +339,47 @@ test("TUN mode QUIC reject stays after direct & forceDirect and skips domestic C
     forceDirectText: "bilibili.com",
   });
   const inbounds = cfgTun.inbounds as Array<Record<string, unknown>>;
-  assert.equal(inbounds.find((i) => i.type === "tun")?.mtu, 1480);
+  const tunInbound = inbounds.find((i) => i.type === "tun");
+  assert.equal(tunInbound?.mtu, 1480);
+  assert.deepEqual(tunInbound?.address, ["198.18.0.1/30"]);
+
+  const tunDns = cfgTun.dns as {
+    strategy: string;
+    rules: Array<Record<string, unknown>>;
+  };
+  assert.equal(tunDns.strategy, "ipv4_only");
+  const idxPrivateDns = tunDns.rules.findIndex((r) => r.rule_set === "geosite-private");
+  const idxAaaaNoError = tunDns.rules.findIndex(
+    (r) =>
+      Array.isArray(r.query_type) &&
+      r.query_type.length === 1 &&
+      r.query_type[0] === "AAAA" &&
+      r.action === "predefined" &&
+      r.rcode === "NOERROR",
+  );
+  const idxDirectDns = tunDns.rules.findIndex((r) => r.clash_mode === "direct");
+  assert.ok(idxPrivateDns >= 0);
+  assert.ok(idxAaaaNoError > idxPrivateDns);
+  assert.ok(idxDirectDns > idxAaaaNoError);
+
+  const cfgSysProxy = buildSingBoxConfig({
+    nodes: [node],
+    selectedOutbound: node.id,
+    routingMode: "rule",
+    tunMode: false,
+    forceProxyText: "",
+    forceDirectText: "",
+  });
+  const sysDns = cfgSysProxy.dns as {
+    strategy: string;
+    rules: Array<Record<string, unknown>>;
+  };
+  assert.equal(sysDns.strategy, "prefer_ipv4");
+  assert.equal(
+    sysDns.rules.some((r) => r.action === "predefined" && r.rcode === "NOERROR"),
+    false,
+  );
+
   const rules = (cfgTun.route as { rules: Array<Record<string, unknown>> }).rules;
   const idxDirectMode = rules.findIndex((r) => r.clash_mode === "direct");
   const idxForceDirect = rules.findIndex(
@@ -285,20 +393,26 @@ test("TUN mode QUIC reject stays after direct & forceDirect and skips domestic C
   assert.ok(idxRuleModeQuic > idxForceDirect);
 });
 
-test("migratePersistedState preserves explicit aiSuiteProxyEnabled and dnsLeakProtection while keeping defaults for legacy data", () => {
+test("migratePersistedState preserves explicit aiSuiteProxyEnabled, dnsLeakProtection, and adBlockEnabled while keeping defaults for legacy data", () => {
   const legacy = migratePersistedState({ routingMode: "rule" }, 2);
   assert.equal(legacy.aiSuiteProxyEnabled, undefined);
   assert.equal(legacy.dnsLeakProtection, undefined);
+  assert.equal(legacy.adBlockEnabled, undefined);
 
   const explicitFalse = migratePersistedState(
-    { aiSuiteProxyEnabled: false, dnsLeakProtection: false },
+    { aiSuiteProxyEnabled: false, dnsLeakProtection: false, adBlockEnabled: false },
     2,
   );
   assert.equal(explicitFalse.aiSuiteProxyEnabled, false);
   assert.equal(explicitFalse.dnsLeakProtection, false);
+  assert.equal(explicitFalse.adBlockEnabled, false);
 
-  const explicitTrue = migratePersistedState({ dnsLeakProtection: true }, 2);
+  const explicitTrue = migratePersistedState(
+    { dnsLeakProtection: true, adBlockEnabled: true },
+    2,
+  );
   assert.equal(explicitTrue.dnsLeakProtection, true);
+  assert.equal(explicitTrue.adBlockEnabled, true);
 });
 
 test("setDnsLeakProtection defaults to true, hot-reloads config when connected, and rolls back on failure", async () => {
@@ -363,6 +477,72 @@ test("setDnsLeakProtection defaults to true, hot-reloads config when connected, 
   }
 });
 
+test("setAdBlockEnabled defaults to true, hot-reloads config when connected, and rolls back on failure", async () => {
+  const node = parseSingleShareUri("trojan://demo@node.example:443#Demo");
+  assert.ok(node);
+
+  const appliedConfigs: string[] = [];
+  let shouldFailReload = false;
+  const app = createAppStore({
+    storage: null,
+    createTelemetrySession: () => ({ configure: () => {}, stop: () => {} }),
+    fetchConnectionsSnapshot: async () => null,
+    queryAutoWinnerNode: async () => null,
+    getSysProxyState: async () => ({ enabled: true, server: "127.0.0.1:7890" }),
+    syncTrayState: async () => {},
+    applyLayNetCoreConfig: async (req) => {
+      appliedConfigs.push(req.configJson);
+      if (shouldFailReload) {
+        return {
+          status: "rolled_back",
+          failureStage: "readiness",
+          error: "mock readiness failure",
+          runningAfter: true,
+        };
+      }
+      return { status: "applied", runningAfter: true };
+    },
+  });
+
+  try {
+    assert.equal(app.useStore.getState().adBlockEnabled, true);
+    app.useStore.setState({ nodes: [node], selectedOutbound: node.id });
+
+    await app.useStore.getState().connectCore();
+    assert.equal(app.useStore.getState().connected, true);
+    assert.equal(appliedConfigs.length, 1);
+    const initialRouteRuleSets = (
+      JSON.parse(appliedConfigs[0]!) as { route: { rule_set: Array<Record<string, unknown>> } }
+    ).route.rule_set;
+    assert.equal(
+      ADBLOCK_RULE_SETS.every((ruleSet) =>
+        initialRouteRuleSets.some((rs) => rs.tag === ruleSet.tag),
+      ),
+      true,
+    );
+
+    await app.useStore.getState().setAdBlockEnabled(false);
+    assert.equal(app.useStore.getState().adBlockEnabled, false);
+    assert.equal(appliedConfigs.length, 2);
+    const disabledRouteRuleSets = (
+      JSON.parse(appliedConfigs[1]!) as { route: { rule_set: Array<Record<string, unknown>> } }
+    ).route.rule_set;
+    assert.equal(
+      disabledRouteRuleSets.some((rs) =>
+        ADBLOCK_RULE_SETS.some((ruleSet) => ruleSet.tag === rs.tag),
+      ),
+      false,
+    );
+
+    shouldFailReload = true;
+    await app.useStore.getState().setAdBlockEnabled(true);
+    assert.equal(app.useStore.getState().adBlockEnabled, false);
+    assert.equal(app.useStore.getState().connected, true);
+  } finally {
+    app.dispose();
+  }
+});
+
 test("laynet-core check passes with zero errors and warnings for generated System Proxy and TUN configs", () => {
   const coreBin = path.resolve(
     process.cwd(),
@@ -385,30 +565,104 @@ test("laynet-core check passes with zero errors and warnings for generated Syste
     for (const tunMode of [false, true]) {
       for (const aiSuiteProxyEnabled of [true, false]) {
         for (const dnsLeakProtection of [true, false]) {
-          const cfg = buildSingBoxConfig({
-            nodes: [node, huNode],
-            selectedOutbound: node.id,
-            routingMode: "rule",
-            tunMode,
-            forceProxyText: "DOMAIN-SUFFIX,openai.com\n1.1.1.1\n10.20.0.0/16\n2606:4700::/32\nfull:api.example.com\ncursor.exe",
-            forceDirectText: "qq.com\n10.8.0.0/16\nkeyword:corp\nWeChat.exe",
-            aiSuiteProxyEnabled,
-            dnsLeakProtection,
-          });
-          const cfgPath = path.join(
-            tmpDir,
-            `sample-tun-${tunMode}-ai-${aiSuiteProxyEnabled}-dns-${dnsLeakProtection}.json`,
-          );
-          fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
-          const output = execFileSync(coreBin, ["check", "-c", cfgPath, "-D", tmpDir], {
-            encoding: "utf8",
-            stdio: ["pipe", "pipe", "pipe"],
-          });
-          assert.equal(output.trim(), "");
+          for (const adBlockEnabled of [true, false]) {
+            const cfg = buildSingBoxConfig({
+              nodes: [node, huNode],
+              selectedOutbound: node.id,
+              routingMode: "rule",
+              tunMode,
+              forceProxyText: "DOMAIN-SUFFIX,openai.com\n1.1.1.1\n10.20.0.0/16\n2606:4700::/32\nfull:api.example.com\ncursor.exe",
+              forceDirectText: "qq.com\n10.8.0.0/16\nkeyword:corp\nWeChat.exe",
+              aiSuiteProxyEnabled,
+              dnsLeakProtection,
+              adBlockEnabled,
+            });
+            const cfgPath = path.join(
+              tmpDir,
+              `sample-tun-${tunMode}-ai-${aiSuiteProxyEnabled}-dns-${dnsLeakProtection}-ad-${adBlockEnabled}.json`,
+            );
+            fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
+            const output = execFileSync(coreBin, ["check", "-c", cfgPath, "-D", tmpDir], {
+              encoding: "utf8",
+              stdio: ["pipe", "pipe", "pipe"],
+            });
+            assert.equal(output.trim(), "");
+          }
         }
       }
     }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("connectCore, reloadCoreConfig, selectOutbound, and setRoutingMode keep selectedOutboundTag and active Clash mode synced", async () => {
+  const node = parseSingleShareUri("trojan://demo@node.example:443#Demo");
+  assert.ok(node);
+
+  const applyRequests: Array<{ routingMode: string; selectedOutboundTag?: string | null }> = [];
+  const traySyncs: Array<{ routingMode: string; selectedOutboundTag?: string | null }> = [];
+  const patchedModes: string[] = [];
+
+  const app = createAppStore({
+    storage: null,
+    createTelemetrySession: () => ({ configure: () => {}, stop: () => {} }),
+    fetchConnectionsSnapshot: async () => null,
+    queryAutoWinnerNode: async () => null,
+    getSysProxyState: async () => ({ enabled: true, server: "127.0.0.1:7890" }),
+    syncTrayState: async (payload) => {
+      traySyncs.push({
+        routingMode: payload.routingMode,
+        selectedOutboundTag: payload.selectedOutboundTag,
+      });
+    },
+    applyLayNetCoreConfig: async (req) => {
+      applyRequests.push({
+        routingMode: req.routingMode,
+        selectedOutboundTag: req.selectedOutboundTag,
+      });
+      return { status: "applied", runningAfter: true };
+    },
+    switchClashOutbound: async () => {},
+    patchClashRoutingMode: async (mode) => {
+      patchedModes.push(mode);
+    },
+  });
+
+  try {
+    app.useStore.setState({
+      nodes: [node],
+      selectedOutbound: "auto",
+      routingMode: "rule",
+    });
+
+    // Disconnected: clicking already-active mode is a no-op
+    await app.useStore.getState().setRoutingMode("rule");
+    assert.deepEqual(patchedModes, []);
+
+    await app.useStore.getState().connectCore();
+    assert.equal(applyRequests.length, 1);
+    assert.equal(applyRequests[0]?.routingMode, "rule");
+    assert.equal(applyRequests[0]?.selectedOutboundTag, "auto");
+
+    await app.useStore.getState().selectOutbound(node.id);
+    assert.equal(traySyncs[traySyncs.length - 1]?.selectedOutboundTag, node.tag);
+
+    await app.useStore.getState().reloadCoreConfig(true);
+    assert.equal(applyRequests.length, 2);
+    assert.equal(applyRequests[1]?.selectedOutboundTag, node.tag);
+
+    // Connected: re-selecting the active mode still resyncs Clash API without pushing duplicate success toast
+    const toastCountBefore = app.useStore.getState().toasts.length;
+    await app.useStore.getState().setRoutingMode("rule");
+    assert.deepEqual(patchedModes, ["rule"]);
+    assert.equal(app.useStore.getState().toasts.length, toastCountBefore);
+
+    // Switching to another mode still pushes toast
+    await app.useStore.getState().setRoutingMode("global");
+    assert.deepEqual(patchedModes, ["rule", "global"]);
+    assert.equal(app.useStore.getState().toasts.length, toastCountBefore + 1);
+  } finally {
+    app.dispose();
   }
 });
