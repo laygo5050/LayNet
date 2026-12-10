@@ -381,11 +381,92 @@ function parseVlessUri(uri: string): ProxyNode | null {
 }
 
 /**
- * 随包 sing-box 1.14 只能校验公钥指纹。Hysteria2 的 `pinSHA256` 是整张证书的 SHA-256，
- * 对应 sing-box 1.15 的 `certificate_sha256`，两种摘要不能互换。无法兑现时必须跳过节点。
+ * 将各种常见的整张证书 SHA-256 指纹格式规范化为 sing-box v1.15 `tls.certificate_sha256` 所需的标准 44 位 Base64。
+ * 支持：64 位 hex（可选冒号分隔）、`sha256:`/`sha256/`/`sha-256:`/`sha-256/` 前缀、标准/URL-safe Base64（43 或 44 位）。
+ */
+export function normalizeCertificateSha256(raw: string): string | null {
+  let stripped = raw.trim();
+  if (!stripped) return null;
+  stripped = stripped.replace(/^sha-?256[:/]/i, "").trim();
+  if (!stripped) return null;
+
+  const hex = stripped.replace(/:/g, "");
+  if (/^[0-9a-f]{64}$/i.test(hex)) {
+    let binary = "";
+    for (let i = 0; i < hex.length; i += 2) {
+      binary += String.fromCharCode(parseInt(hex.slice(i, i + 2), 16));
+    }
+    return btoa(binary);
+  }
+
+  let normalized = stripped.replace(/-/g, "+").replace(/_/g, "/");
+  if (normalized.length === 43) {
+    normalized += "=";
+  }
+  if (!/^[A-Za-z0-9+/]{43}=$/.test(normalized)) {
+    return null;
+  }
+  try {
+    const decoded = atob(normalized);
+    if (decoded.length !== 32) return null;
+    if (btoa(decoded) !== normalized) return null;
+    return normalized;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 将规范化的标准 Base64 证书指纹转换回 64 位小写 hex（用于 Hysteria2 分享链接 `pinSHA256`）。
+ */
+export function certificateSha256ToHex(base64Pin: string): string {
+  const decoded = atob(base64Pin);
+  let hex = "";
+  for (let i = 0; i < decoded.length; i++) {
+    hex += decoded.charCodeAt(i).toString(16).padStart(2, "0");
+  }
+  return hex;
+}
+
+function extractHysteria2PinSha256Param(
+  uri: string | null | undefined,
+): string | null {
+  if (!uri) return null;
+  const trimmed = uri.trim();
+  const schemeIdx = trimmed.indexOf("://");
+  if (schemeIdx <= 0) return null;
+  const scheme = trimmed.slice(0, schemeIdx).toLowerCase();
+  if (scheme !== "hy2" && scheme !== "hysteria2") return null;
+
+  let rest = trimmed.slice(schemeIdx + 3);
+  const hashIdx = rest.indexOf("#");
+  if (hashIdx !== -1) rest = rest.slice(0, hashIdx);
+  const queryIdx = rest.indexOf("?");
+  if (queryIdx === -1) return null;
+
+  const params = new URLSearchParams(rest.slice(queryIdx + 1));
+  for (const [key, value] of params.entries()) {
+    if (key.toLowerCase() === "pinsha256" && value.trim() !== "") {
+      return value.trim();
+    }
+  }
+  return null;
+}
+
+export function extractValidHysteria2CertPin(
+  uri: string | null | undefined,
+): string | undefined {
+  const raw = extractHysteria2PinSha256Param(uri);
+  if (raw === null) return undefined;
+  return normalizeCertificateSha256(raw) ?? undefined;
+}
+
+/**
+ * 内置 sing-box 1.15 已支持 `tls.certificate_sha256` 整张证书指纹校验；
+ * 若链接里的 `pinSHA256` 格式无效，则不能静默忽略，必须跳过节点。
  */
 export const HYSTERIA2_CERT_PIN_SKIP_REASON =
-  "Hysteria2 要求 pinSHA256 整张证书指纹，当前内置 sing-box 1.14 无法校验整证，且不能改用公钥指纹，已跳过该节点";
+  "Hysteria2 的 pinSHA256 证书指纹格式无效，已跳过该节点";
 
 export type CertPinSkipEffect = "fallback-auto" | "stay-disconnected";
 
@@ -396,7 +477,7 @@ export function formatCertPinSkipSummary(
   const base =
     count === 1
       ? HYSTERIA2_CERT_PIN_SKIP_REASON
-      : `已跳过 ${count} 个 Hysteria2 节点：要求 pinSHA256 整张证书指纹，当前内核无法校验，且不能改用公钥指纹`;
+      : `已跳过 ${count} 个 Hysteria2 节点：pinSHA256 证书指纹格式无效`;
   if (effect === "stay-disconnected") {
     return `${base}。没有其他可用节点，已保持断开`;
   }
@@ -433,30 +514,13 @@ export function formatSkipSummary(
   return `已跳过 ${skipped.length} 个节点：${parts.join("；")}`;
 }
 
-/** 分享链接是否要求当前内核无法兑现的整证指纹。只认 Hysteria2 查询参数 `pinSHA256`。 */
+/** 分享链接是否包含当前无法校验的整证指纹（即 Hysteria2 查询参数 `pinSHA256` 存在但格式无效）。 */
 export function shareUriRequiresUnsupportedCertPin(
   uri: string | null | undefined,
 ): boolean {
-  if (!uri) return false;
-  const trimmed = uri.trim();
-  const schemeIdx = trimmed.indexOf("://");
-  if (schemeIdx <= 0) return false;
-  const scheme = trimmed.slice(0, schemeIdx).toLowerCase();
-  if (scheme !== "hy2" && scheme !== "hysteria2") return false;
-
-  let rest = trimmed.slice(schemeIdx + 3);
-  const hashIdx = rest.indexOf("#");
-  if (hashIdx !== -1) rest = rest.slice(0, hashIdx);
-  const queryIdx = rest.indexOf("?");
-  if (queryIdx === -1) return false;
-
-  const params = new URLSearchParams(rest.slice(queryIdx + 1));
-  for (const [key, value] of params.entries()) {
-    if (key.toLowerCase() === "pinsha256" && value.trim() !== "") {
-      return true;
-    }
-  }
-  return false;
+  const raw = extractHysteria2PinSha256Param(uri);
+  if (raw === null) return false;
+  return normalizeCertificateSha256(raw) === null;
 }
 
 export function omitUnsupportedCertPinNodes(nodes: ProxyNode[]): ProxyNode[] {
@@ -464,7 +528,10 @@ export function omitUnsupportedCertPinNodes(nodes: ProxyNode[]): ProxyNode[] {
 }
 
 function parseHysteria2Uri(uri: string): ProxyNode | null {
-  if (shareUriRequiresUnsupportedCertPin(uri)) return null;
+  const rawPin = extractHysteria2PinSha256Param(uri);
+  const certificateSha256 =
+    rawPin !== null ? normalizeCertificateSha256(rawPin) : null;
+  if (rawPin !== null && !certificateSha256) return null;
   const parsed = dissectStandardProxyUri(uri, 443);
   if (!parsed) return null;
 
@@ -522,6 +589,7 @@ function parseHysteria2Uri(uri: string): ProxyNode | null {
       sni,
       insecure: insecure || undefined,
       alpn,
+      ...(certificateSha256 ? { certificateSha256 } : {}),
       obfsPassword,
       upMbps,
       downMbps,
@@ -1003,6 +1071,7 @@ export function getNodeConnectionKey(node: ProxyNode): string {
       insecure: Boolean(node.vless.insecure),
       alpn: node.vless.alpn ?? [],
       fingerprint: node.vless.fingerprint ?? "",
+      certificateSha256: node.vless.certificateSha256 ?? "",
       reality: node.vless.reality ?? null,
       transport: normalizeTransportForKey(node.vless.transport),
     });
@@ -1017,6 +1086,7 @@ export function getNodeConnectionKey(node: ProxyNode): string {
       sni: node.hysteria2.sni ?? "",
       insecure: Boolean(node.hysteria2.insecure),
       alpn: node.hysteria2.alpn ?? [],
+      certificateSha256: node.hysteria2.certificateSha256 ?? "",
       obfsPassword: node.hysteria2.obfsPassword ?? "",
     });
   }
@@ -1042,6 +1112,7 @@ export function getNodeConnectionKey(node: ProxyNode): string {
       insecure: Boolean(node.vmess.insecure),
       alpn: node.vmess.alpn ?? [],
       fingerprint: node.vmess.fingerprint ?? "",
+      certificateSha256: node.vmess.certificateSha256 ?? "",
       transport: normalizeTransportForKey(node.vmess.transport),
     });
   }
@@ -1054,6 +1125,7 @@ export function getNodeConnectionKey(node: ProxyNode): string {
       insecure: Boolean(node.trojan.insecure),
       alpn: node.trojan.alpn ?? [],
       fingerprint: node.trojan.fingerprint ?? "",
+      certificateSha256: node.trojan.certificateSha256 ?? "",
       transport: normalizeTransportForKey(node.trojan.transport),
     });
   }

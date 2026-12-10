@@ -11,6 +11,7 @@ import {
   getNodeConnectionKey,
   getNodeDisplayMap,
   matchSubscriptionNodeIds,
+  normalizeCertificateSha256,
   parseBatchSubscriptionContent,
   parseShareBatch,
   parseSingleShareUri,
@@ -876,8 +877,13 @@ test("Item 5: telemetry traffic/connections/logs trigger zero partialize and zer
   }
 });
 
-const PIN_URI =
-  "hy2://pw@pin.example:443?insecure=1&pinSHA256=abcdEF0123456789abcdEF0123456789abcdEF01234=#Pinned";
+const VALID_PIN_HEX =
+  "477b2806de7094b26ae28ab1c072ba75eefb3575632e75377bd434919129e822";
+const VALID_PIN_B64 = Buffer.from(VALID_PIN_HEX, "hex").toString("base64");
+const VALID_PIN_URI =
+  `hy2://pw@pin.example:443?sni=pin.example&pinSHA256=${VALID_PIN_HEX}#Pinned`;
+const INVALID_PIN_URI =
+  "hy2://pw@badpin.example:443?insecure=1&pinSHA256=not-a-valid-sha256#BadPin";
 const GOOD_HY2_URI = "hy2://pw@good.example:443#Good";
 
 function toastText(messages: Array<{ message: string }>): string {
@@ -945,47 +951,87 @@ function persistedNodes(
   });
 }
 
-test("Bugfix 1: hysteria2 pinSHA256 is skipped while ordinary nodes stay usable", () => {
-  assert.equal(parseSingleShareUri(PIN_URI), null);
+test("Bugfix 1: valid hysteria2 pinSHA256 emits tls.certificate_sha256 while malformed pinSHA256 is skipped", () => {
+  const validNode = parseSingleShareUri(VALID_PIN_URI);
+  assert.ok(validNode);
+  assert.equal(validNode.hysteria2?.certificateSha256, VALID_PIN_B64);
+  assert.equal(shareUriRequiresUnsupportedCertPin(VALID_PIN_URI), false);
+
+  const colonHex = VALID_PIN_HEX.match(/.{2}/g)!.join(":");
+  assert.equal(normalizeCertificateSha256(colonHex), VALID_PIN_B64);
+  assert.equal(normalizeCertificateSha256(`sha256:${colonHex}`), VALID_PIN_B64);
+  assert.equal(normalizeCertificateSha256(`sha-256/${VALID_PIN_HEX}`), VALID_PIN_B64);
+  assert.equal(normalizeCertificateSha256(VALID_PIN_B64), VALID_PIN_B64);
+  assert.equal(
+    normalizeCertificateSha256(VALID_PIN_B64.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "")),
+    VALID_PIN_B64,
+  );
+  // Non-canonical trailing padding bits in base64 must be rejected
+  assert.equal(
+    normalizeCertificateSha256(`${VALID_PIN_B64.slice(0, 42)}B=`),
+    null,
+  );
+
+  const base64PinNode = parseSingleShareUri(
+    `hysteria2://pw@b64pin.example:443?pinSHA256=${encodeURIComponent(VALID_PIN_B64)}#B64Pin`,
+  );
+  assert.ok(base64PinNode);
+  assert.equal(base64PinNode.hysteria2?.certificateSha256, VALID_PIN_B64);
+
+  assert.equal(parseSingleShareUri(INVALID_PIN_URI), null);
   assert.equal(
     shareUriRequiresUnsupportedCertPin("hy2://pw@plain.example:443?pinSHA256="),
     false,
   );
+  assert.equal(shareUriRequiresUnsupportedCertPin(INVALID_PIN_URI), true);
   const insecure = parseSingleShareUri(
     "hy2://pw@plain.example:443?insecure=1#Plain",
   );
   assert.equal(insecure?.hysteria2?.insecure, true);
 
   const batch = parseShareBatch(
-    btoa(`${PIN_URI}\n${GOOD_HY2_URI}`),
+    btoa(`${VALID_PIN_URI}\n${INVALID_PIN_URI}\n${GOOD_HY2_URI}`),
   );
-  assert.equal(batch.nodes.length, 1);
-  assert.equal(batch.nodes[0]?.server, "good.example");
+  assert.equal(batch.nodes.length, 2);
+  assert.equal(batch.nodes[0]?.server, "pin.example");
+  assert.equal(batch.nodes[1]?.server, "good.example");
   assert.equal(batch.skipped.length, 1);
   assert.match(batch.skipped[0]?.reason ?? "", /pinSHA256/);
 
-  const leaked: ProxyNode = {
-    id: "pinned-node",
-    tag: "node-pinned-node",
-    name: "Pinned",
+  const leakedInvalid: ProxyNode = {
+    id: "bad-pinned-node",
+    tag: "node-bad-pinned-node",
+    name: "BadPinned",
     protocol: "hysteria2",
-    server: "pin.example",
+    server: "badpin.example",
     serverPort: 443,
-    rawUri: PIN_URI,
-    hysteria2: { password: "pw", sni: "pin.example", insecure: true },
+    rawUri: INVALID_PIN_URI,
+    hysteria2: { password: "pw", sni: "badpin.example", insecure: true },
   };
-  const good = batch.nodes[0]!;
+  const good = batch.nodes[1]!;
   for (const tunMode of [false, true]) {
     const cfg = buildSingBoxConfig({
-      nodes: [leaked, good],
-      selectedOutbound: leaked.id,
+      nodes: [validNode, leakedInvalid, good],
+      selectedOutbound: leakedInvalid.id,
       routingMode: "rule",
       tunMode,
       forceProxyText: "",
       forceDirectText: "",
     });
-    assertServerAbsent(cfg, "pin.example");
+    assertServerAbsent(cfg, "badpin.example");
     const outbounds = cfg.outbounds as Array<Record<string, unknown>>;
+    const pinnedOutbound = outbounds.find(
+      (outbound) => outbound.server === "pin.example",
+    );
+    assert.ok(pinnedOutbound);
+    assert.deepEqual(
+      (pinnedOutbound.tls as Record<string, unknown>).certificate_sha256,
+      [VALID_PIN_B64],
+    );
+    assert.equal(
+      (pinnedOutbound.tls as Record<string, unknown>).insecure,
+      undefined,
+    );
     assert.equal(
       outbounds.some((outbound) => outbound.server === "good.example"),
       true,
@@ -1002,8 +1048,8 @@ test("Bugfix 1: hysteria2 pinSHA256 is skipped while ordinary nodes stay usable"
   assert.match(formatCertPinSkipSummary(1, "fallback-auto"), /自动选择/);
 });
 
-test("Bugfix 1: clipboard and subscription import skip the fingerprint node only", async () => {
-  const mixed = `${PIN_URI}\n${GOOD_HY2_URI}`;
+test("Bugfix 1: clipboard and subscription import keep valid pinSHA256 and skip malformed fingerprint node only", async () => {
+  const mixed = `${VALID_PIN_URI}\n${INVALID_PIN_URI}\n${GOOD_HY2_URI}`;
   const clipboard = createHarness();
   clipboard.setClipboard(mixed);
   const clipApp = createAppStore(clipboard.deps);
@@ -1011,8 +1057,11 @@ test("Bugfix 1: clipboard and subscription import skip the fingerprint node only
     await clipApp.useStore.getState().initializeApp();
     await clipApp.useStore.getState().importFromClipboard();
     const nodes = clipApp.useStore.getState().nodes;
-    assert.equal(nodes.length, 1);
-    assert.equal(nodes[0]?.server, "good.example");
+    assert.equal(nodes.length, 2);
+    assert.deepEqual(
+      nodes.map((n) => n.server),
+      ["pin.example", "good.example"],
+    );
     assert.match(toastText(clipApp.useStore.getState().toasts), /pinSHA256/);
     assertServerAbsent(
       buildSingBoxConfig({
@@ -1023,7 +1072,7 @@ test("Bugfix 1: clipboard and subscription import skip the fingerprint node only
         forceProxyText: "",
         forceDirectText: "",
       }),
-      "pin.example",
+      "badpin.example",
     );
   } finally {
     clipApp.dispose();
@@ -1037,9 +1086,12 @@ test("Bugfix 1: clipboard and subscription import skip the fingerprint node only
     await subApp.useStore.getState().initializeApp();
     await subApp.useStore.getState().addSubscription("Mixed", subUrl);
     const state = subApp.useStore.getState();
-    assert.equal(state.nodes.length, 1);
-    assert.equal(state.nodes[0]?.server, "good.example");
-    assert.equal(state.subscriptions[0]?.nodeCount, 1);
+    assert.equal(state.nodes.length, 2);
+    assert.deepEqual(
+      state.nodes.map((n) => n.server),
+      ["pin.example", "good.example"],
+    );
+    assert.equal(state.subscriptions[0]?.nodeCount, 2);
     assert.match(toastText(state.toasts), /pinSHA256/);
     assertServerAbsent(
       buildSingBoxConfig({
@@ -1050,30 +1102,40 @@ test("Bugfix 1: clipboard and subscription import skip the fingerprint node only
         forceProxyText: "",
         forceDirectText: "",
       }),
-      "pin.example",
+      "badpin.example",
     );
   } finally {
     subApp.dispose();
   }
 });
 
-test("Bugfix 1: saved fingerprint node is removed before silent restore or tray reconnect", async () => {
+test("Bugfix 1: malformed fingerprint node is removed while valid pinSHA256 node is hydrated before silent restore", async () => {
   const good = parseSingleShareUri(GOOD_HY2_URI)!;
-  const pinned: ProxyNode = {
-    id: "pinned-node",
-    tag: "node-pinned-node",
-    name: "Pinned",
+  const legacyValidPinned: ProxyNode = {
+    id: "valid-pinned-node",
+    tag: "node-valid-pinned-node",
+    name: "ValidPinned",
     protocol: "hysteria2",
     server: "pin.example",
     serverPort: 443,
-    rawUri: PIN_URI,
-    hysteria2: { password: "pw", sni: "pin.example", insecure: true },
+    rawUri: VALID_PIN_URI,
+    hysteria2: { password: "pw", sni: "pin.example" },
+  };
+  const invalidPinned: ProxyNode = {
+    id: "bad-pinned-node",
+    tag: "node-bad-pinned-node",
+    name: "BadPinned",
+    protocol: "hysteria2",
+    server: "badpin.example",
+    serverPort: 443,
+    rawUri: INVALID_PIN_URI,
+    hysteria2: { password: "pw", sni: "badpin.example", insecure: true },
   };
   const silent = createHarness(
     {
       [PERSIST_STORAGE_KEY]: persistedNodes(
-        [pinned, good],
-        pinned.id,
+        [legacyValidPinned, invalidPinned, good],
+        invalidPinned.id,
       ),
     },
     { silent: true },
@@ -1086,20 +1148,29 @@ test("Bugfix 1: saved fingerprint node is removed before silent restore or tray 
     assert.equal(state.selectedOutbound, "auto");
     assert.deepEqual(
       state.nodes.map((node) => node.server),
-      ["good.example"],
+      ["pin.example", "good.example"],
     );
+    assert.equal(state.nodes[0]?.hysteria2?.certificateSha256, VALID_PIN_B64);
     assert.equal(silent.settleCalls[0], true);
     assert.equal(silent.applyCalls.length, 1);
-    assertServerAbsent(
-      JSON.parse(silent.applyCalls[0]!.configJson) as Record<string, unknown>,
-      "pin.example",
+    const appliedCfg = JSON.parse(
+      silent.applyCalls[0]!.configJson,
+    ) as Record<string, unknown>;
+    assertServerAbsent(appliedCfg, "badpin.example");
+    const appliedOutbounds = appliedCfg.outbounds as Array<Record<string, unknown>>;
+    const appliedPin = appliedOutbounds.find(
+      (outbound) => outbound.server === "pin.example",
+    );
+    assert.deepEqual(
+      (appliedPin?.tls as Record<string, unknown>)?.certificate_sha256,
+      [VALID_PIN_B64],
     );
     assert.match(state.certPinNotice ?? "", /自动选择/);
     const saved = JSON.parse(silent.storage.peekRaw(PERSIST_STORAGE_KEY)!) as {
       state: { nodes: ProxyNode[]; certPinNotice: string };
     };
     assert.equal(
-      saved.state.nodes.some((node) => node.server === "pin.example"),
+      saved.state.nodes.some((node) => node.server === "badpin.example"),
       false,
     );
   } finally {
@@ -1133,7 +1204,7 @@ test("Bugfix 1: saved fingerprint node is removed before silent restore or tray 
   }
 
   const onlyPin = createHarness({
-    [PERSIST_STORAGE_KEY]: persistedNodes([pinned], pinned.id),
+    [PERSIST_STORAGE_KEY]: persistedNodes([invalidPinned], invalidPinned.id),
   });
   const onlyApp = createAppStore(onlyPin.deps);
   try {
@@ -1148,7 +1219,7 @@ test("Bugfix 1: saved fingerprint node is removed before silent restore or tray 
   }
 });
 
-test("Bugfix 1: subscription changing to a cert pin drops the previous fingerprint-less node", async () => {
+test("Bugfix 1: subscription changing to invalid cert pin drops the previous node, while valid pinSHA256 updates cleanly", async () => {
   const url = "https://example.com/hy2-sub";
   const h = createHarness();
   h.subBodies.set(url, GOOD_HY2_URI);
@@ -1161,7 +1232,7 @@ test("Bugfix 1: subscription changing to a cert pin drops the previous fingerpri
     await app.useStore.getState().selectOutbound(previousId);
     h.applyCalls.length = 0;
     h.settleCalls.length = 0;
-    h.subBodies.set(url, PIN_URI);
+    h.subBodies.set(url, INVALID_PIN_URI);
     const subId = app.useStore.getState().subscriptions[0]!.id;
     await app.useStore.getState().refreshSubscription(subId, false);
     assert.equal(app.useStore.getState().nodes.length, 0);
@@ -1192,7 +1263,7 @@ test("Bugfix 1: subscription changing to a cert pin drops the previous fingerpri
     mixed.applyCalls.length = 0;
     mixed.subBodies.set(
       mixedUrl,
-      `${PIN_URI}\ntrojan://demo@keep.example:443#Keep`,
+      `${INVALID_PIN_URI}\ntrojan://demo@keep.example:443#Keep`,
     );
     const subId = mixedApp.useStore.getState().subscriptions[0]!.id;
     await mixedApp.useStore.getState().refreshSubscription(subId, false);
@@ -1200,7 +1271,7 @@ test("Bugfix 1: subscription changing to a cert pin drops the previous fingerpri
     assert.equal(state.connected, true);
     assert.equal(state.selectedOutbound, "auto");
     assert.equal(
-      state.nodes.some((node) => node.server === "pin.example"),
+      state.nodes.some((node) => node.server === "badpin.example"),
       false,
     );
     assert.equal(
@@ -1214,7 +1285,7 @@ test("Bugfix 1: subscription changing to a cert pin drops the previous fingerpri
     assert.equal(mixed.applyCalls.length, 1);
     assertServerAbsent(
       JSON.parse(mixed.applyCalls[0]!.configJson) as Record<string, unknown>,
-      "pin.example",
+      "badpin.example",
     );
     assertServerAbsent(
       JSON.parse(mixed.applyCalls[0]!.configJson) as Record<string, unknown>,
@@ -1427,11 +1498,13 @@ test("a tray reconnect without a reusable cache generates a config from current 
   const app = createAppStore(h.deps);
   try {
     await app.useStore.getState().importRawLinks(
-      `${PIN_URI}\ntrojan://demo@current.example:443#Current`,
+      `${INVALID_PIN_URI}\n${VALID_PIN_URI}\ntrojan://demo@current.example:443#Current`,
     );
     await app.useStore.getState().initializeApp();
     assert.equal(h.applyCalls.length, 1);
     assert.match(h.applyCalls[0]!.configJson, /current\.example/);
+    assert.match(h.applyCalls[0]!.configJson, /certificate_sha256/);
+    assert.doesNotMatch(h.applyCalls[0]!.configJson, /badpin\.example/);
     assert.doesNotMatch(h.applyCalls[0]!.configJson, /pinSHA256/);
     assert.equal(app.useStore.getState().connected, true);
   } finally {

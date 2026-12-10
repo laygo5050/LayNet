@@ -16,7 +16,7 @@
 
 ### 前端（`src/`）
 - 负责所有单节点分享链接（`vless://`, `vmess://`, `hy2://`, `hysteria2://`, `ss://`, `trojan://`）与 Base64/远程订阅的解析。
-- 负责在内存中合成符合 **`sing-box v1.14+`** 规范的 `running-config.json`。
+- 负责在内存中合成符合 **`sing-box v1.15+`** 规范的 `running-config.json`（当前随包 `v1.15.0-alpha.17`）。
 - 直接通过 `fetch` 与 `WebSocket` 连接内核 Clash API（`http://127.0.0.1:9090` / `ws://127.0.0.1:9090`），实现：
   - HTTP 204 真连接延迟测速（`GET /proxies/{name}/delay?url=https://www.gstatic.com/generate_204&timeout=5000`）
   - 毫秒级切换出站节点（`PUT /proxies/{selector}`）
@@ -52,7 +52,7 @@
    - 支持剪贴板一键批量导入单节点链接或 Base64 订阅，支持远程订阅 URL 保存及启动静默刷新。
    - 完整解析：
      - `vless://`（含 Reality `pbk`/`sid`/`sni`/`fp`/`xtls-rprx-vision` 及 `ws`/`grpc` 传输）
-     - `hy2://` / `hysteria2://`（含 `sni`、`obfs`、`insecure=1` 及端口跳跃 `mport` 转换为 `sing-box` `"server_ports": ["起始:结束"]` 冒号格式）
+     - `hy2://` / `hysteria2://`（含 `sni`、`obfs`、`insecure=1`、`pinSHA256` 整证指纹转 `tls.certificate_sha256` Base64 数组，及端口跳跃 `mport` 转换为 `sing-box` `"server_ports": ["起始:结束"]` 冒号格式）
      - `ss://`（SIP002 / Legacy Base64）
      - `trojan://`（TLS / WS / gRPC）
      - `vmess://`（v2rayN Base64 JSON；`port`/`aid` 兼容数字与字符串；`ws`/`grpc`/`http`/`httpupgrade`。kcp、quic、xhttp 与 TCP HTTP 头混淆跳过并说明原因）
@@ -72,13 +72,13 @@
    - 在正常退出、Rust `PanicHook`、窗口退出事件中，强制重置 Windows 注册表系统代理（调用 `InternetSetOptionW` 立即刷新）并清理 `laynet-core` 子进程。
    - 每次 `LayNet` 冷启动尚未连接时，主动执行一次残留系统代理复位与孤儿 `laynet-core` 进程清理，杜绝异常断电或强杀后浏览器断网。
 
-2. **双路防污染 DNS 固化内置（严格遵循 `sing-box v1.14+` 规范）**
+2. **双路防污染 DNS 固化内置（严格遵循 `sing-box v1.15+` 规范）**
    - 严禁使用已废弃的旧版字符串 `address` 或 `geoip`/`geosite` 字段！必须使用新版带 `type` 的 `dns.servers`：
      - `dns-direct`: `{"type": "udp", "tag": "dns-direct", "server": "223.5.5.5"}`，用于解析 `geosite-cn` 规则集及 `route.default_domain_resolver: "dns-direct"`。
      - `dns-remote`: `{"type": "https", "tag": "dns-remote", "server": "1.1.1.1", "detour": "proxy"}`，作为默认兜底 `final` DNS 走代理防污染。
-   - 路由规则使用新版 `{"action": "sniff"}`、`{"protocol": "dns", "action": "hijack-dns"}` 以及远程 `.srs` 二进制规则集（`geosite-cn.srs` / `geoip-cn.srs`，`download_detour: "proxy"`，开启 `experimental.cache_file` 本地缓存）。
+   - 路由规则使用新版 `{"action": "sniff"}`、`{"protocol": "dns", "action": "hijack-dns"}` 以及远程 `.srs` 二进制规则集（`geosite-cn.srs` / `geoip-cn.srs`，`http_client: { detour: "proxy" }`，开启 `experimental.cache_file` 本地缓存）。
 
 3. **局域网与本地虚拟网卡自动绕过**
    - 系统代理 `ProxyOverride` 完整排除：`localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*;<local>`。
    - 顶层 `route` 强制开启 `"auto_detect_interface": true` 自动绑定真实物理网卡（避开 VMware `VMnet`、WSL2、Hyper-V 虚拟网卡冲突）。
-   - TUN 模式固定 `"stack": "system"`、`route_exclude_address` 排除私有网段，并在路由内置 `{"ip_is_private": true, "outbound": "direct"}`。
+   - TUN 模式使用 1.15 默认 `sing-tun` 栈（省略已废弃的 `stack` 字段）、`route_exclude_address` 排除私有网段，并在路由内置 `{"ip_is_private": true, "outbound": "direct"}`。

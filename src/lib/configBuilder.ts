@@ -611,7 +611,9 @@ export function nodeToSingBoxOutbound(
         enabled: true,
         server_name: v.serverName || node.server,
       };
-      if (v.insecure) {
+      if (v.certificateSha256 && !v.reality) {
+        tls.certificate_sha256 = [v.certificateSha256];
+      } else if (v.insecure) {
         tls.insecure = true;
       }
       if (v.alpn && v.alpn.length > 0) {
@@ -679,7 +681,9 @@ export function nodeToSingBoxOutbound(
       enabled: true,
       server_name: h.sni || node.server,
     };
-    if (h.insecure) {
+    if (h.certificateSha256) {
+      tls.certificate_sha256 = [h.certificateSha256];
+    } else if (h.insecure) {
       tls.insecure = true;
     }
     if (h.alpn && h.alpn.length > 0) {
@@ -729,7 +733,11 @@ export function nodeToSingBoxOutbound(
         enabled: true,
         server_name: v.serverName || node.server,
       };
-      if (v.insecure) tls.insecure = true;
+      if (v.certificateSha256) {
+        tls.certificate_sha256 = [v.certificateSha256];
+      } else if (v.insecure) {
+        tls.insecure = true;
+      }
       if (v.alpn && v.alpn.length > 0) tls.alpn = v.alpn;
       if (v.fingerprint) {
         tls.utls = { enabled: true, fingerprint: v.fingerprint };
@@ -756,7 +764,9 @@ export function nodeToSingBoxOutbound(
       enabled: true,
       server_name: t.sni || node.server,
     };
-    if (t.insecure) {
+    if (t.certificateSha256) {
+      tls.certificate_sha256 = [t.certificateSha256];
+    } else if (t.insecure) {
       tls.insecure = true;
     }
     if (t.alpn && t.alpn.length > 0) {
@@ -813,7 +823,7 @@ function isRoutableAutoCandidate(server: string): boolean {
 }
 
 /**
- * 严格遵循 sing-box v1.14+ 规范合成完整极速版 `running-config.json`
+ * 严格遵循 sing-box v1.15+ 规范合成完整极速版 `running-config.json`
  */
 export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<string, unknown> {
   const mixedPort = input.mixedPort ?? 7890;
@@ -892,7 +902,6 @@ export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<strin
       mtu: 1480,
       auto_route: true,
       strict_route: true,
-      stack: "system",
       route_exclude_address: [
         "10.0.0.0/8",
         "100.64.0.0/10",
@@ -1322,7 +1331,7 @@ export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<strin
           tag: "geosite-private",
           format: "binary",
           url: "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-private.srs",
-          download_detour: "proxy",
+          http_client: { detour: "proxy" },
           update_interval: "3d",
         },
         {
@@ -1330,7 +1339,7 @@ export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<strin
           tag: "geosite-cn",
           format: "binary",
           url: "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs",
-          download_detour: "proxy",
+          http_client: { detour: "proxy" },
           update_interval: "3d",
         },
         {
@@ -1338,7 +1347,7 @@ export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<strin
           tag: "geosite-geolocation-!cn",
           format: "binary",
           url: "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-geolocation-!cn.srs",
-          download_detour: "proxy",
+          http_client: { detour: "proxy" },
           update_interval: "3d",
         },
         {
@@ -1346,7 +1355,7 @@ export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<strin
           tag: "geoip-cn",
           format: "binary",
           url: "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs",
-          download_detour: "proxy",
+          http_client: { detour: "proxy" },
           update_interval: "3d",
         },
         ...(adBlockEnabled
@@ -1355,7 +1364,7 @@ export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<strin
               tag: ruleSet.tag,
               format: ruleSet.format,
               url: ruleSet.url,
-              download_detour: "proxy",
+              http_client: { detour: "proxy" },
               update_interval: "3d",
             }))
           : []),

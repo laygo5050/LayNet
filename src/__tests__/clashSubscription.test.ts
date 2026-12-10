@@ -130,8 +130,9 @@ proxies:
   assert.equal(outbound.down_mbps, 200);
 });
 
-test("Clash import skips unsupported proxies and certificate pins, keeps the rest", () => {
+test("Clash import converts valid certificate pins and skips unsupported proxies or invalid pins", () => {
   const pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+  const pinB64 = Buffer.from(pin, "hex").toString("base64");
   const batch = parseShareBatch(`
 proxies:
   - name: good
@@ -152,6 +153,12 @@ proxies:
     port: 443
     password: pw
     fingerprint: ${pin}
+  - name: bad-pinned
+    type: hysteria2
+    server: 9.9.9.9
+    port: 443
+    password: pw
+    fingerprint: sha256:deadbeef
   - name: chrome-fp
     type: hysteria2
     server: 4.4.4.4
@@ -188,7 +195,19 @@ proxies:
 `);
   assert.deepEqual(
     batch.nodes.map((node) => node.server).sort(),
-    ["1.1.1.1", "4.4.4.4", "6.6.6.6"],
+    ["1.1.1.1", "3.3.3.3", "4.4.4.4", "6.6.6.6"],
+  );
+  const pinnedNode = batch.nodes.find((node) => node.server === "3.3.3.3");
+  assert.ok(pinnedNode);
+  assert.equal(pinnedNode.hysteria2?.certificateSha256, pinB64);
+  assert.match(pinnedNode.rawUri, new RegExp(`pinSHA256=${pin}`));
+  const roundTripped = parseSingleShareUri(pinnedNode.rawUri);
+  assert.ok(roundTripped);
+  assert.equal(getNodeConnectionKey(roundTripped), getNodeConnectionKey(pinnedNode));
+  const pinnedOutbound = nodeToSingBoxOutbound(pinnedNode, 0, 0);
+  assert.deepEqual(
+    (pinnedOutbound.tls as Record<string, unknown>).certificate_sha256,
+    [pinB64],
   );
   const reasons = batch.skipped.map((item) => item.reason).join("\n");
   assert.match(reasons, /vmess/);
@@ -196,8 +215,62 @@ proxies:
   assert.match(reasons, /自定义 CA/);
   assert.match(reasons, /前置代理/);
   assert.match(reasons, /混淆/);
-  assert.doesNotMatch(formatSkipSummary(batch.skipped), /^Hysteria2 要求 pinSHA256/);
+  assert.doesNotMatch(formatSkipSummary(batch.skipped), /^Hysteria2 的 pinSHA256/);
   assert.match(formatSkipSummary(batch.skipped), /vmess/);
+});
+
+test("Clash trojan, vless, and vmess support certificate pins alongside uTLS client-fingerprint", () => {
+  const hexPin = "477b2806de7094b26ae28ab1c072ba75eefb3575632e75377bd434919129e822";
+  const b64Pin = Buffer.from(hexPin, "hex").toString("base64");
+  const batch = parseShareBatch(`
+proxies:
+  - name: trojan-pin
+    type: trojan
+    server: tr.example
+    port: 443
+    password: secret
+    fingerprint: ${hexPin}
+    client-fingerprint: chrome
+  - name: vless-pin
+    type: vless
+    server: vl.example
+    port: 443
+    uuid: 11111111-1111-1111-1111-111111111111
+    tls: true
+    fingerprint: "${b64Pin}"
+    client-fingerprint: firefox
+  - name: vmess-pin
+    type: vmess
+    server: vm.example
+    port: 443
+    uuid: 22222222-2222-2222-2222-222222222222
+    tls: true
+    fingerprint: ${hexPin}
+  - name: reality-pin
+    type: vless
+    server: bad-reality.example
+    port: 443
+    uuid: 33333333-3333-3333-3333-333333333333
+    tls: true
+    fingerprint: ${hexPin}
+    reality-opts:
+      public-key: pubkey123
+      short-id: abcd
+`);
+  assert.equal(batch.nodes.length, 3);
+  assert.equal(batch.skipped.length, 1);
+  assert.match(batch.skipped[0]?.reason ?? "", /Reality/);
+
+  const trOut = nodeToSingBoxOutbound(batch.nodes[0]!, 0, 0);
+  assert.deepEqual((trOut.tls as Record<string, unknown>).certificate_sha256, [b64Pin]);
+  assert.deepEqual((trOut.tls as Record<string, unknown>).utls, { enabled: true, fingerprint: "chrome" });
+
+  const vlOut = nodeToSingBoxOutbound(batch.nodes[1]!, 0, 0);
+  assert.deepEqual((vlOut.tls as Record<string, unknown>).certificate_sha256, [b64Pin]);
+  assert.deepEqual((vlOut.tls as Record<string, unknown>).utls, { enabled: true, fingerprint: "firefox" });
+
+  const vmOut = nodeToSingBoxOutbound(batch.nodes[2]!, 0, 0);
+  assert.deepEqual((vmOut.tls as Record<string, unknown>).certificate_sha256, [b64Pin]);
 });
 
 test("Clash vless, trojan and shadowsocks round-trip into the existing URI parser", () => {

@@ -45,6 +45,7 @@ import {
 } from "../lib/subscriptionInfo";
 import {
   ensureUniqueTags,
+  extractValidHysteria2CertPin,
   formatCertPinSkipSummary,
   formatSkipSummary,
   getNodeDisplayMap,
@@ -431,7 +432,23 @@ export function migratePersistedState(
   }
 
   const normalizedNodes = ensureUniqueTags(
-    keptNodes.map((n) => ({ ...n, testing: false })),
+    keptNodes.map((n) => {
+      if (
+        n.protocol === "hysteria2" &&
+        n.hysteria2 &&
+        !n.hysteria2.certificateSha256
+      ) {
+        const hydratedPin = extractValidHysteria2CertPin(n.rawUri);
+        if (hydratedPin) {
+          return {
+            ...n,
+            testing: false,
+            hysteria2: { ...n.hysteria2, certificateSha256: hydratedPin },
+          };
+        }
+      }
+      return { ...n, testing: false };
+    }),
   );
 
   if (

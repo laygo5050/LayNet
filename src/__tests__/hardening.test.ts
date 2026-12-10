@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -41,10 +41,13 @@ function checkConfig(cfg: Record<string, unknown>, name: string): void {
   try {
     const cfgPath = path.join(dir, `${name}.json`);
     fs.writeFileSync(cfgPath, JSON.stringify(cfg));
-    const output = execFileSync(coreBin, ["check", "-c", cfgPath, "-D", dir], {
+    const res = spawnSync(coreBin, ["check", "-c", cfgPath, "-D", dir], {
       encoding: "utf8",
+      stdio: ["pipe", "pipe", "pipe"],
     });
-    assert.equal(output.trim(), "");
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+    assert.equal((res.stdout ?? "").trim(), "");
+    assert.equal((res.stderr ?? "").trim(), "");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

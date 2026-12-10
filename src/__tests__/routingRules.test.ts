@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -279,7 +281,8 @@ test("buildSingBoxConfig wires five-stage pipeline, hosts/local DNS, 500ms cn-pr
   );
   for (const rs of route.rule_set) {
     assert.equal(rs.update_interval, "3d");
-    assert.equal(rs.download_detour, "proxy");
+    assert.deepEqual(rs.http_client, { detour: "proxy" });
+    assert.equal(rs.download_detour, undefined);
   }
   for (const expected of ADBLOCK_RULE_SETS) {
     const adBlockRuleSet = route.rule_set.find((rs) => rs.tag === expected.tag);
@@ -555,10 +558,13 @@ test("laynet-core check passes with zero errors and warnings for generated Syste
   const node = parseSingleShareUri(
     "hysteria2://secret@hy2.example:443/?sni=hy2.example&mport=20000-40000#HY2",
   );
+  const pinnedHy2 = parseSingleShareUri(
+    "hysteria2://admin:secret@64.83.30.218:443/?sni=64.83.30.218&obfs=salamander&obfs-password=obfspw&pinSHA256=477b2806de7094b26ae28ab1c072ba75eefb3575632e75377bd434919129e822#HY2-Pin",
+  );
   const huNode = parseSingleShareUri(
     "vless://11111111-1111-1111-1111-111111111111@hu.example:443?security=tls&type=httpupgrade&host=hu.example&path=/ws#VLESS-HU",
   );
-  assert.ok(node && huNode);
+  assert.ok(node && pinnedHy2 && huNode);
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "laynet-core-check-"));
   try {
@@ -567,8 +573,8 @@ test("laynet-core check passes with zero errors and warnings for generated Syste
         for (const dnsLeakProtection of [true, false]) {
           for (const adBlockEnabled of [true, false]) {
             const cfg = buildSingBoxConfig({
-              nodes: [node, huNode],
-              selectedOutbound: node.id,
+              nodes: [node, pinnedHy2, huNode],
+              selectedOutbound: pinnedHy2.id,
               routingMode: "rule",
               tunMode,
               forceProxyText: "DOMAIN-SUFFIX,openai.com\n1.1.1.1\n10.20.0.0/16\n2606:4700::/32\nfull:api.example.com\ncursor.exe",
@@ -582,16 +588,202 @@ test("laynet-core check passes with zero errors and warnings for generated Syste
               `sample-tun-${tunMode}-ai-${aiSuiteProxyEnabled}-dns-${dnsLeakProtection}-ad-${adBlockEnabled}.json`,
             );
             fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
-            const output = execFileSync(coreBin, ["check", "-c", cfgPath, "-D", tmpDir], {
+            const res = spawnSync(coreBin, ["check", "-c", cfgPath, "-D", tmpDir], {
               encoding: "utf8",
               stdio: ["pipe", "pipe", "pipe"],
             });
-            assert.equal(output.trim(), "");
+            assert.equal(res.status, 0, res.stderr || res.stdout);
+            assert.equal((res.stdout ?? "").trim(), "");
+            assert.equal((res.stderr ?? "").trim(), "");
           }
         }
       }
     }
   } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+async function getFreeLocalPort(): Promise<number> {
+  return await new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      if (!addr || typeof addr === "string") {
+        srv.close(() => reject(new Error("failed to allocate ephemeral port")));
+        return;
+      }
+      const port = addr.port;
+      srv.close((err) => (err ? reject(err) : resolve(port)));
+    });
+  });
+}
+
+test("laynet-core run boots to Clash API ready with zero WARN/ERROR/FATAL on sing-box 1.15", async () => {
+  const coreBin = path.resolve(
+    process.cwd(),
+    "src-tauri",
+    "binaries",
+    "laynet-core-x86_64-pc-windows-msvc.exe",
+  );
+  if (!fs.existsSync(coreBin)) return;
+
+  const emptyRuleSet = JSON.stringify({
+    version: 3,
+    rules: [{ domain: ["example.invalid"] }],
+  });
+  const ruleServer = http.createServer((_req, res) => {
+    res.writeHead(200, {
+      "Content-Type": "application/json",
+      Connection: "close",
+    });
+    res.end(emptyRuleSet);
+  });
+  const proxyServer = http.createServer((_req, res) => {
+    res.writeHead(200, {
+      "Content-Type": "application/json",
+      Connection: "close",
+    });
+    res.end(emptyRuleSet);
+  });
+  proxyServer.on("connect", (req, clientSocket) => {
+    const [host, portStr] = (req.url ?? "").split(":");
+    const targetPort = Number(portStr);
+    if (!host || !Number.isFinite(targetPort)) {
+      clientSocket.destroy();
+      return;
+    }
+    const upstream = net.connect(targetPort, host, () => {
+      clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+      upstream.pipe(clientSocket);
+      clientSocket.pipe(upstream);
+    });
+    upstream.on("error", () => clientSocket.destroy());
+    clientSocket.on("error", () => upstream.destroy());
+  });
+
+  await Promise.all([
+    new Promise<void>((resolve) => ruleServer.listen(0, "127.0.0.1", resolve)),
+    new Promise<void>((resolve) => proxyServer.listen(0, "127.0.0.1", resolve)),
+  ]);
+
+  const ruleAddr = ruleServer.address();
+  const proxyAddr = proxyServer.address();
+  assert.ok(ruleAddr && typeof ruleAddr !== "string");
+  assert.ok(proxyAddr && typeof proxyAddr !== "string");
+
+  const [mixedPort, clashApiPort] = await Promise.all([
+    getFreeLocalPort(),
+    getFreeLocalPort(),
+  ]);
+
+  const pinnedHy2 = parseSingleShareUri(
+    "hysteria2://admin:secret@64.83.30.218:443/?sni=64.83.30.218&obfs=salamander&obfs-password=obfspw&pinSHA256=477b2806de7094b26ae28ab1c072ba75eefb3575632e75377bd434919129e822#HY2-Pin",
+  );
+  assert.ok(pinnedHy2);
+
+  const secret = "0".repeat(64);
+  const cfg = buildSingBoxConfig({
+    nodes: [pinnedHy2],
+    selectedOutbound: pinnedHy2.id,
+    routingMode: "rule",
+    tunMode: false,
+    mixedPort,
+    clashApiPort,
+    clashApiSecret: secret,
+    forceProxyText: "openai.com\ncursor.exe",
+    forceDirectText: "qq.com\nWeChat.exe",
+    aiSuiteProxyEnabled: true,
+    dnsLeakProtection: false,
+    adBlockEnabled: true,
+  });
+
+  const outbounds = cfg.outbounds as Array<Record<string, unknown>>;
+  outbounds.push({
+    type: "http",
+    tag: "mock-proxy",
+    server: "127.0.0.1",
+    server_port: proxyAddr.port,
+  });
+  const proxyGroup = outbounds.find((o) => o.tag === "proxy") as {
+    outbounds: string[];
+    default: string;
+  };
+  proxyGroup.outbounds.unshift("mock-proxy");
+  proxyGroup.default = "mock-proxy";
+
+  const route = cfg.route as { rule_set: Array<Record<string, unknown>> };
+  for (const rs of route.rule_set) {
+    assert.deepEqual(rs.http_client, { detour: "proxy" });
+    rs.format = "source";
+    rs.url = `http://127.0.0.1:${ruleAddr.port}/${String(rs.tag)}.json`;
+  }
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "laynet-core-run-"));
+  const cfgPath = path.join(tmpDir, "running-config.json");
+  fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
+
+  const cleanEnv: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (!k.toUpperCase().startsWith("ENABLE_DEPRECATED_")) {
+      cleanEnv[k] = v;
+    }
+  }
+
+  const child = spawn(coreBin, ["run", "-c", cfgPath, "-D", tmpDir], {
+    env: cleanEnv,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let stdout = "";
+  let stderr = "";
+  child.stdout.on("data", (chunk) => {
+    stdout += chunk.toString();
+  });
+  child.stderr.on("data", (chunk) => {
+    stderr += chunk.toString();
+  });
+
+  try {
+    let apiVersion: { version?: string } | null = null;
+    for (let i = 0; i < 30; i++) {
+      if (child.exitCode !== null) break;
+      try {
+        const res = await fetch(`http://127.0.0.1:${clashApiPort}/version`, {
+          headers: { Authorization: `Bearer ${secret}` },
+        });
+        if (res.ok) {
+          apiVersion = (await res.json()) as { version?: string };
+          break;
+        }
+      } catch {
+        // wait for Clash API listener
+      }
+      await new Promise((r) => setTimeout(r, 200));
+    }
+
+    assert.ok(
+      apiVersion?.version?.includes("1.15"),
+      `Clash API did not become ready. exitCode=${child.exitCode}\nstdout=${stdout}\nstderr=${stderr}`,
+    );
+    assert.doesNotMatch(stderr, /\b(WARN|ERROR|FATAL)\b/);
+    assert.doesNotMatch(stderr, /ENABLE_DEPRECATED/);
+    assert.doesNotMatch(stdout, /\b(WARN|ERROR|FATAL)\b/);
+  } finally {
+    if (child.exitCode === null) {
+      child.kill("SIGKILL");
+      await new Promise<void>((resolve) => {
+        child.once("exit", () => resolve());
+        setTimeout(resolve, 1000);
+      });
+    }
+    ruleServer.closeAllConnections?.();
+    proxyServer.closeAllConnections?.();
+    await Promise.all([
+      new Promise<void>((resolve) => ruleServer.close(() => resolve())),
+      new Promise<void>((resolve) => proxyServer.close(() => resolve())),
+    ]);
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

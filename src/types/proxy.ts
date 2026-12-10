@@ -24,6 +24,7 @@ export interface VlessOptions {
   insecure?: boolean;
   alpn?: string[];
   fingerprint?: string;
+  certificateSha256?: string;
   reality?: {
     publicKey: string;
     shortId: string;
@@ -38,6 +39,7 @@ export interface Hysteria2Options {
   sni?: string;
   insecure?: boolean;
   alpn?: string[];
+  certificateSha256?: string;
   obfsPassword?: string;
   upMbps?: number;
   downMbps?: number;
@@ -60,6 +62,7 @@ export interface VmessOptions {
   insecure?: boolean;
   alpn?: string[];
   fingerprint?: string;
+  certificateSha256?: string;
   transport?: NodeTransportConfig;
 }
 
@@ -69,6 +72,7 @@ export interface TrojanOptions {
   insecure?: boolean;
   alpn?: string[];
   fingerprint?: string;
+  certificateSha256?: string;
   transport?: NodeTransportConfig;
 }
 

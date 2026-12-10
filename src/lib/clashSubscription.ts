@@ -1,9 +1,11 @@
 import { parse as parseYaml } from "yaml";
 import type { NodeTransportConfig, ProxyNode } from "../types/proxy";
 import {
+  certificateSha256ToHex,
   HYSTERIA2_CERT_PIN_SKIP_REASON,
   makeNodeId,
   makeStableOutboundTag,
+  normalizeCertificateSha256,
   normalizeHopInterval,
   normalizeMportToSingBox,
   type ParsedShareBatch,
@@ -47,7 +49,8 @@ type Converted =
 /**
  * 把 Clash / Mihomo 订阅（含完整配置或单独的 proxies 列表）转成 LayNet 节点。
  * 不是 Clash 文档时返回 null，交给分享链接解析。
- * Hysteria2 的 `fingerprint` 在 Clash 里是整张证书的 SHA-256，和分享链接的 pinSHA256 一样，当前内核校验不了。
+ * Hysteria2 的 `fingerprint` 在 Clash 里是整张证书的 SHA-256，和分享链接的 `pinSHA256` 一样，
+ * 在 sing-box 1.15+ 中映射到 `tls.certificate_sha256`；格式无效时才跳过节点。
  * `chrome` 这类 uTLS 名字不是证书指纹，不能据此丢弃节点。
  */
 export function tryParseClashSubscription(
@@ -165,8 +168,8 @@ function convertVmess(
     return skip(label, `节点「${label}」的 alterId 无效，已跳过`);
   }
   const client = readClientFingerprint(proxy);
-  if (client.certPin) {
-    return skip(label, `节点「${label}」要求证书指纹，当前内核无法校验，已跳过`);
+  if (client.invalidCertPin) {
+    return skip(label, `节点「${label}」的证书指纹格式无效，已跳过`);
   }
   const insecure = bool(field(proxy, "skip-cert-verify", "insecure"));
   if (requiresCustomCa(proxy, insecure)) {
@@ -218,6 +221,9 @@ function convertVmess(
         ...(insecure ? { insecure: true } : {}),
         ...(alpn.length > 0 ? { alpn } : {}),
         ...(client.fingerprint ? { fingerprint: client.fingerprint } : {}),
+        ...(tlsEnabled && client.certificateSha256
+          ? { certificateSha256: client.certificateSha256 }
+          : {}),
         ...(transportResult.transport ? { transport: transportResult.transport } : {}),
       },
     }),
@@ -236,9 +242,14 @@ function convertHysteria2(
     return skip(label, `节点「${label}」缺少密码，已跳过`);
   }
   const password = scalarString(passwordValue);
-  const fingerprint = scalarString(field(proxy, "fingerprint"));
-  if (isCertPin(fingerprint)) {
-    return skip(label, HYSTERIA2_CERT_PIN_SKIP_REASON);
+  const rawFingerprint = scalarString(field(proxy, "fingerprint"));
+  let certificateSha256: string | undefined;
+  if (rawFingerprint && !UTLS_NAMES.has(rawFingerprint.toLowerCase())) {
+    const normalized = normalizeCertificateSha256(rawFingerprint);
+    if (!normalized) {
+      return skip(label, HYSTERIA2_CERT_PIN_SKIP_REASON);
+    }
+    certificateSha256 = normalized;
   }
   const insecure = bool(field(proxy, "skip-cert-verify", "insecure"));
   if (requiresCustomCa(proxy, insecure)) {
@@ -271,6 +282,7 @@ function convertHysteria2(
     insecure,
     obfsPassword: obfsPassword || undefined,
     alpn,
+    certificateSha256,
     serverPorts: endpoint.serverPorts,
     hopInterval,
     upMbps,
@@ -286,6 +298,7 @@ function convertHysteria2(
         sni,
         ...(insecure ? { insecure: true } : {}),
         ...(alpn.length > 0 ? { alpn } : {}),
+        ...(certificateSha256 ? { certificateSha256 } : {}),
         ...(obfsPassword ? { obfsPassword } : {}),
         ...(upMbps ? { upMbps } : {}),
         ...(downMbps ? { downMbps } : {}),
@@ -308,8 +321,8 @@ function convertVless(
     return skip(label, `节点「${label}」使用了不支持的 VLESS 加密，已跳过`);
   }
   const client = readClientFingerprint(proxy);
-  if (client.certPin) {
-    return skip(label, `节点「${label}」要求证书指纹，当前内核无法校验，已跳过`);
+  if (client.invalidCertPin) {
+    return skip(label, `节点「${label}」的证书指纹格式无效，已跳过`);
   }
   const insecure = bool(field(proxy, "skip-cert-verify", "insecure"));
   if (requiresCustomCa(proxy, insecure)) {
@@ -318,6 +331,9 @@ function convertVless(
   const reality = readReality(proxy);
   if (reality === "missing-key") {
     return skip(label, `节点「${label}」缺少 Reality 公钥，已跳过`);
+  }
+  if (reality && client.certificateSha256) {
+    return skip(label, `节点「${label}」不能同时启用 Reality 与证书指纹，已跳过`);
   }
   const transportResult = parseClashTransport(proxy);
   if (transportResult.unsupported) {
@@ -373,6 +389,9 @@ function convertVless(
         ...(insecure ? { insecure: true } : {}),
         ...(alpn.length > 0 ? { alpn } : {}),
         ...(fingerprint ? { fingerprint } : {}),
+        ...(tlsEnabled && client.certificateSha256
+          ? { certificateSha256: client.certificateSha256 }
+          : {}),
         ...(reality ? { reality } : {}),
         ...(transportResult.transport ? { transport: transportResult.transport } : {}),
       },
@@ -393,8 +412,8 @@ function convertTrojan(
   }
   const password = scalarString(passwordValue);
   const client = readClientFingerprint(proxy);
-  if (client.certPin) {
-    return skip(label, `节点「${label}」要求证书指纹，当前内核无法校验，已跳过`);
+  if (client.invalidCertPin) {
+    return skip(label, `节点「${label}」的证书指纹格式无效，已跳过`);
   }
   const insecure = bool(field(proxy, "skip-cert-verify", "insecure"));
   if (requiresCustomCa(proxy, insecure)) {
@@ -432,6 +451,9 @@ function convertTrojan(
         ...(insecure ? { insecure: true } : {}),
         ...(alpn.length > 0 ? { alpn } : {}),
         ...(client.fingerprint ? { fingerprint: client.fingerprint } : {}),
+        ...(client.certificateSha256
+          ? { certificateSha256: client.certificateSha256 }
+          : {}),
         ...(transportResult.transport ? { transport: transportResult.transport } : {}),
       },
     }),
@@ -522,15 +544,27 @@ function readReality(
 
 function readClientFingerprint(proxy: Record<string, unknown>): {
   fingerprint?: string;
-  certPin: boolean;
+  certificateSha256?: string;
+  invalidCertPin: boolean;
 } {
   const pinned = scalarString(field(proxy, "fingerprint"));
-  if (isCertPin(pinned)) return { certPin: true };
-  const named =
-    scalarString(field(proxy, "client-fingerprint")) ||
-    (pinned && !isCertPin(pinned) ? pinned : "");
-  if (!named) return { certPin: false };
-  return { fingerprint: named.toLowerCase(), certPin: false };
+  const clientFp = scalarString(field(proxy, "client-fingerprint"));
+  if (pinned && !UTLS_NAMES.has(pinned.toLowerCase())) {
+    const normalized = normalizeCertificateSha256(pinned);
+    if (normalized) {
+      return {
+        ...(clientFp ? { fingerprint: clientFp.toLowerCase() } : {}),
+        certificateSha256: normalized,
+        invalidCertPin: false,
+      };
+    }
+    if (isMalformedCertPin(pinned)) {
+      return { invalidCertPin: true };
+    }
+  }
+  const named = clientFp || pinned;
+  if (!named) return { invalidCertPin: false };
+  return { fingerprint: named.toLowerCase(), invalidCertPin: false };
 }
 
 interface TransportParse {
@@ -654,6 +688,7 @@ function buildHy2Uri(input: {
   insecure: boolean;
   obfsPassword?: string;
   alpn: string[];
+  certificateSha256?: string;
   serverPorts?: string[];
   hopInterval?: string;
   upMbps?: number;
@@ -665,6 +700,12 @@ function buildHy2Uri(input: {
     ["obfs", input.obfsPassword ? "salamander" : undefined],
     ["obfs-password", input.obfsPassword],
     ["alpn", input.alpn.length > 0 ? input.alpn.join(",") : undefined],
+    [
+      "pinSHA256",
+      input.certificateSha256
+        ? certificateSha256ToHex(input.certificateSha256)
+        : undefined,
+    ],
     ["mport", input.serverPorts ? formatServerPorts(input.serverPorts) : undefined],
     ["hop", input.hopInterval],
     ["upmbps", input.upMbps ? String(input.upMbps) : undefined],
@@ -872,12 +913,15 @@ function parseMbps(value: unknown): number | undefined {
   return Math.round(mbps);
 }
 
-function isCertPin(value: string): boolean {
+function isMalformedCertPin(value: string): boolean {
   const trimmed = value.trim();
   if (!trimmed || UTLS_NAMES.has(trimmed.toLowerCase())) return false;
-  const hex = trimmed.replace(/:/g, "");
-  if (/^[0-9a-f]{64}$/i.test(hex)) return true;
-  return /^[A-Za-z0-9+/_-]{43}={0,1}$/.test(trimmed);
+  return (
+    trimmed.includes(":") ||
+    /^sha-?256[:/]/i.test(trimmed) ||
+    (/^[0-9a-f]+$/i.test(trimmed) && trimmed.length >= 32) ||
+    (/^[A-Za-z0-9+/_=-]+$/.test(trimmed) && trimmed.length >= 32)
+  );
 }
 
 function hasPluginDelimiter(value: string): boolean {
