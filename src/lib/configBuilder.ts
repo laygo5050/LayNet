@@ -878,6 +878,34 @@ export function nodeToSingBoxOutbound(
   };
 }
 
+/**
+ * 节点实际生成的出站怎样校验服务器证书。直接读 `nodeToSingBoxOutbound` 的结果，与运行配置用同一份判断：
+ * - `none`：不走 TLS（Shadowsocks、未开 TLS 的 VLESS / VMess）
+ * - `reality`：Reality 用公钥认证，不依赖证书链，`insecure` 对它不构成风险
+ * - `pinned`：按整张证书 SHA-256 指纹校验（此时链接里的 `insecure` 不会写进配置）
+ * - `skipped`：`insecure` 生效，完全不校验证书，可被中间人冒充
+ * - `verified`：按系统证书链正常校验
+ */
+export type NodeCertVerification = "none" | "reality" | "pinned" | "skipped" | "verified";
+
+export function getNodeCertVerification(node: ProxyNode): NodeCertVerification {
+  let out: Record<string, unknown>;
+  try {
+    out = nodeToSingBoxOutbound(node);
+  } catch {
+    return "none";
+  }
+  const tls = out.tls as Record<string, unknown> | undefined;
+  if (!tls || tls.enabled !== true) return "none";
+  const reality = tls.reality as { enabled?: unknown } | undefined;
+  if (reality?.enabled === true) return "reality";
+  if (Array.isArray(tls.certificate_sha256) && tls.certificate_sha256.length > 0) {
+    return "pinned";
+  }
+  if (tls.insecure === true) return "skipped";
+  return "verified";
+}
+
 export function hasValidProtocolConfig(node: ProxyNode): boolean {
   if (!node || typeof node.server !== "string" || !node.server.trim()) return false;
   if (

@@ -10,13 +10,18 @@ import {
   Plus,
   RefreshCw,
   Search,
+  ShieldAlert,
   Sparkles,
   Trash2,
   X,
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { formatRelativeTime, formatSubscriptionQuota } from "../lib/formatters";
-import { resolveHy2CongestionControl } from "../lib/configBuilder";
+import {
+  getNodeCertVerification,
+  resolveHy2CongestionControl,
+  type NodeCertVerification,
+} from "../lib/configBuilder";
 import {
   cardActivationShouldSwitch,
   formatConnectionDuration,
@@ -189,6 +194,20 @@ export function NodesView() {
   };
 
   const displayMap = useMemo(() => getNodeDisplayMap(nodes), [nodes]);
+  const certMap = useMemo(
+    () =>
+      new Map<string, NodeCertVerification>(
+        nodes.map((node) => [node.id, getNodeCertVerification(node)]),
+      ),
+    [nodes],
+  );
+  const insecureCount = useMemo(() => {
+    let count = 0;
+    for (const status of certMap.values()) {
+      if (status === "skipped") count += 1;
+    }
+    return count;
+  }, [certMap]);
   const autoWinnerDisplay = useMemo(
     () => resolveNodeDisplayName(nodes, autoWinnerNode, displayMap),
     [nodes, autoWinnerNode, displayMap],
@@ -437,6 +456,17 @@ export function NodesView() {
             正在核对内核实际出站，确认前可重新选择节点。
           </p>
         )}
+        {insecureCount > 0 && (
+          <p
+            role="note"
+            className="flex items-start gap-1.5 px-2 text-xs text-rose-600 dark:text-rose-300"
+          >
+            <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <span>
+              {insecureCount} 个节点跳过了证书校验，连接可能被中间人冒充，「自动选择」也可能选中它们。节点提供方能给出证书指纹的话，重新导入带指纹的链接即可。
+            </span>
+          </p>
+        )}
         {/* 置顶自动选择卡片 */}
         <div
           onClick={() => void requestOutboundSwitch("auto")}
@@ -511,6 +541,7 @@ export function NodesView() {
               const exitLocked = exitLock && node.id === lockedOutboundId;
               const displayName = displayMap.get(node.id) ?? node.name;
               const lockedLabel = exitLocked ? "已锁定" : "";
+              const certStatus = certMap.get(node.id) ?? "none";
 
               const latencyPill = (() => {
                 if (node.testing) {
@@ -579,13 +610,21 @@ export function NodesView() {
                           </span>
                         )}
                       </span>
+                      {certStatus === "skipped" && (
+                        <span
+                          title="链接带 insecure / allowInsecure 且没有证书指纹：不校验服务器证书，连接可能被中间人冒充"
+                          className="shrink-0 rounded-full bg-rose-500/12 px-1.5 py-0.5 text-[9px] font-bold text-rose-600 dark:text-rose-300"
+                        >
+                          未校验证书
+                        </span>
+                      )}
                     </div>
                     <div className="mt-1 truncate font-mono text-[10px] text-slate-400">
                       {node.server}:{node.serverPort}
                       {node.hysteria2?.serverPorts?.length
                         ? ` · 跳跃`
                         : ""}
-                      {node.hysteria2?.certificateSha256 ? ` · 锁证` : ""}
+                      {certStatus === "pinned" ? " · 锁证" : ""}
                       {node.protocol === "hysteria2" &&
                         (() => {
                           const cc = resolveHy2CongestionControl(
