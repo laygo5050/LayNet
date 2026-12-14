@@ -515,4 +515,59 @@ test("dual-stack success never claims a proxy exit without correlated outbound e
   });
   assert.equal(discarded.discarded, true);
   assert.equal(discarded.ipv4.status, "not_applicable");
+
+  // Regression: IPv6 addresses and 64-hex secrets in reasonCode must be redacted, and posture only keeps whitelisted fields
+  const redactedReport = buildSanitizedDiagnosticReport({
+    connected: false,
+    effectivePolicy: null,
+    draftRoutingMode: "rule",
+    draftTunMode: false,
+    draftSysProxy: true,
+    draftDnsLeakProtection: true,
+    draftFakeIpEnabled: false,
+    draftAdBlockEnabled: true,
+    draftAiSuiteProxyEnabled: true,
+    hasPendingDraftChanges: false,
+    dnsPathStatus: "not_applicable",
+    dnsPathReasonCode: "2001:db8::1",
+    clockCrossCheck: null,
+    qualitySummary: null,
+    dualStackResult: null,
+    monitoringStartedAt: 1,
+    eventCounts: {
+      manual_disconnect: 0,
+      core_exited: 0,
+      reconnected: 0,
+      config_rollback: 0,
+      manual_switch: 0,
+      auto_winner_changed: 0,
+    },
+    networkEvents: [
+      {
+        id: 1,
+        ts: 1,
+        type: "core_exited",
+        reasonCode: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        summary: "secret",
+        count: 1,
+      },
+    ],
+    posture: {
+      leakGuard: "armed",
+      exitLock: "locked",
+      intercepting: false,
+      displayLanguage: "matched",
+      autoTimezone: "disabled",
+      locationConsent: "deny",
+      physicalIpv6: "tun_intercepted",
+      geoCrossCheck: "consistent",
+      geoCrossCheckSources: 4,
+      startupRecovery: "elevated_ready",
+      ...({ physicalIpv6Aliases: ["Wi-Fi Secret"] } as Record<string, unknown>),
+    },
+  });
+  assert.equal(redactedReport.verificationScope.dnsPathReasonCode, "redacted_reason");
+  assert.equal(redactedReport.metrics.recentEventReasonCodes[0]?.reasonCode, "redacted_reason");
+  assert.equal("physicalIpv6Aliases" in redactedReport.posture, false);
+  assert.equal(redactedReport.posture.leakGuard, "armed");
 });

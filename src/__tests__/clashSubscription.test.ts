@@ -519,3 +519,49 @@ proxies:
   assert.equal(outbound.hop_interval_max, "45s");
   assert.equal(outbound.bbr_profile, "aggressive");
 });
+
+test("regression: ?ed= middle query param, h2-opts.host, MBps case-sensitivity, and invalid uTLS/port filtering", () => {
+  const wsNode = parseSingleShareUri(
+    "vless://11111111-1111-1111-1111-111111111111@ws.example:443?security=tls&type=ws&path=%2Fws%3Ffoo%3D1%26ed%3D2048%26bar%3D2&fp=invalid_fp#WS",
+  );
+  assert.ok(wsNode);
+  assert.equal(wsNode.vless?.transport?.path, "/ws?foo=1&bar=2");
+  assert.equal(wsNode.vless?.transport?.maxEarlyData, 2048);
+  assert.equal(wsNode.vless?.fingerprint, undefined);
+
+  assert.equal(
+    parseSingleShareUri("vless://11111111-1111-1111-1111-111111111111@bad.example:99999#BadPort"),
+    null,
+  );
+  assert.equal(
+    parseSingleShareUri("hy2://pw@2001:db8::1#UnbracketedV6"),
+    null,
+  );
+
+  const clashBatch = parseShareBatch(`
+proxies:
+  - name: h2-node
+    type: trojan
+    server: "[2001:db8::1]"
+    port: 443
+    password: pw
+    network: h2
+    h2-opts:
+      path: /h2
+      host:
+        - a.example
+        - b.example
+  - name: hy2-bw
+    type: hysteria2
+    server: 198.51.100.2
+    port: 443
+    password: pw
+    up: 10 MBps
+    down: 100 Mbps
+`);
+  assert.equal(clashBatch.nodes.length, 2);
+  assert.equal(clashBatch.nodes[0]?.server, "2001:db8::1");
+  assert.equal(clashBatch.nodes[0]?.trojan?.transport?.host, "a.example,b.example");
+  assert.equal(clashBatch.nodes[1]?.hysteria2?.upMbps, 80);
+  assert.equal(clashBatch.nodes[1]?.hysteria2?.downMbps, 100);
+});

@@ -8,7 +8,13 @@ import {
   normalizeBbrProfile,
   normalizeCertificateSha256,
   normalizeMportToSingBox,
+  normalizePacketEncoding,
+  normalizeUtlsFingerprint,
+  normalizeVlessFlow,
   parseHopIntervalRange,
+  stripEarlyData,
+  SUPPORTED_SS_CIPHERS,
+  UTLS_NAMES,
   type ParsedShareBatch,
   type SkippedShareLink,
 } from "./uriParser";
@@ -21,26 +27,6 @@ const VMESS_SECURITY = new Set([
   "chacha20-poly1305",
   "none",
   "zero",
-]);
-
-const UTLS_NAMES = new Set([
-  "chrome",
-  "firefox",
-  "safari",
-  "ios",
-  "android",
-  "edge",
-  "360",
-  "qq",
-  "random",
-  "randomized",
-  "chrome_psk",
-  "chrome_psk_shuffle",
-  "chrome_padding",
-  "chrome_pq",
-  "chrome_pq_psk",
-  "ios_auto",
-  "hellchrome",
 ]);
 
 type Converted =
@@ -364,12 +350,19 @@ function convertVless(
     scalarString(field(proxy, "servername", "server-name", "sni")) ||
     (tlsEnabled ? endpoint.server : "");
   const alpn = stringList(field(proxy, "alpn"));
-  const flow = transportResult.transport
-    ? undefined
-    : scalarString(field(proxy, "flow")) || undefined;
-  const packetEncoding =
-    scalarString(field(proxy, "packet-encoding", "packetEncoding")).toLowerCase() ||
-    "xudp";
+  const flowResult = transportResult.transport
+    ? { flow: undefined, unsupported: false }
+    : normalizeVlessFlow(field(proxy, "flow"));
+  if (flowResult.unsupported) {
+    return skip(
+      label,
+      `节点「${label}」使用了不支持的 VLESS flow ${scalarString(field(proxy, "flow"))}，已跳过`,
+    );
+  }
+  const flow = flowResult.flow;
+  const packetEncoding = normalizePacketEncoding(
+    field(proxy, "packet-encoding", "packetEncoding"),
+  );
   const fingerprint =
     client.fingerprint || (reality ? "chrome" : undefined);
   const name = scalarString(proxy.name) || `VLESS ${endpoint.server}:${endpoint.port}`;
@@ -478,8 +471,11 @@ function convertShadowsocks(
 ): Converted {
   const endpoint = readEndpoint(proxy);
   if (!endpoint) return skip(label, `节点「${label}」缺少服务器或端口，已跳过`);
-  const method = scalarString(field(proxy, "cipher", "method"));
+  const method = scalarString(field(proxy, "cipher", "method")).toLowerCase();
   if (!method) return skip(label, `节点「${label}」缺少加密方式，已跳过`);
+  if (!SUPPORTED_SS_CIPHERS.has(method)) {
+    return skip(label, `节点「${label}」使用了不支持的 Shadowsocks 加密 ${method}，已跳过`);
+  }
   const passwordValue = field(proxy, "password");
   if (passwordValue === undefined) {
     return skip(label, `节点「${label}」缺少密码，已跳过`);
@@ -517,20 +513,20 @@ interface Endpoint {
 }
 
 function readEndpoint(proxy: Record<string, unknown>): Endpoint | null {
-  const server = scalarString(proxy.server);
+  const server = scalarString(proxy.server).replace(/^\[(.+)\]$/, "$1");
   if (!server) return null;
   const portsRaw = scalarString(field(proxy, "ports", "mport", "port-range"));
   let serverPorts = portsRaw ? normalizeMportToSingBox(portsRaw) : [];
+  let port = parsePort(proxy.port);
+  if (port === undefined && serverPorts.length > 0) {
+    const first = Number(serverPorts[0]!.split(":")[0]);
+    if (Number.isInteger(first) && first >= 1 && first <= 65535) port = first;
+  }
   if (
     serverPorts.length === 1 &&
     serverPorts[0]!.split(":")[0] === serverPorts[0]!.split(":")[1]
   ) {
     serverPorts = [];
-  }
-  let port = parsePort(proxy.port);
-  if (port === undefined && serverPorts.length > 0) {
-    const first = Number(serverPorts[0]!.split(":")[0]);
-    if (Number.isInteger(first) && first >= 1 && first <= 65535) port = first;
   }
   if (port === undefined) return null;
   return {
@@ -559,12 +555,12 @@ function readClientFingerprint(proxy: Record<string, unknown>): {
   invalidCertPin: boolean;
 } {
   const pinned = scalarString(field(proxy, "fingerprint"));
-  const clientFp = scalarString(field(proxy, "client-fingerprint"));
+  const clientFp = normalizeUtlsFingerprint(field(proxy, "client-fingerprint"));
   if (pinned && !UTLS_NAMES.has(pinned.toLowerCase())) {
     const normalized = normalizeCertificateSha256(pinned);
     if (normalized) {
       return {
-        ...(clientFp ? { fingerprint: clientFp.toLowerCase() } : {}),
+        ...(clientFp ? { fingerprint: clientFp } : {}),
         certificateSha256: normalized,
         invalidCertPin: false,
       };
@@ -573,9 +569,9 @@ function readClientFingerprint(proxy: Record<string, unknown>): {
       return { invalidCertPin: true };
     }
   }
-  const named = clientFp || pinned;
-  if (!named) return { invalidCertPin: false };
-  return { fingerprint: named.toLowerCase(), invalidCertPin: false };
+  const fingerprint = clientFp || normalizeUtlsFingerprint(pinned);
+  if (!fingerprint) return { invalidCertPin: false };
+  return { fingerprint, invalidCertPin: false };
 }
 
 interface TransportParse {
@@ -608,7 +604,8 @@ function parseClashTransport(proxy: Record<string, unknown>): TransportParse {
   }
   if (network === "h2" || network === "http") {
     const opts = asRecord(field(proxy, "h2-opts", "http-opts")) ?? {};
-    const host = headerHost(opts.headers);
+    const h2Hosts = stringList(opts.host);
+    const host = (h2Hosts.length > 0 ? h2Hosts.join(",") : headerHost(opts.headers)) || undefined;
     return {
       transport: {
         type: "http",
@@ -892,18 +889,6 @@ function encodeBase64Utf8(input: string): string {
   return btoa(binary);
 }
 
-function stripEarlyData(path: string): { path: string; earlyData?: number } {
-  const matched = path.match(/^(.*?)(?:\?|&)ed=(\d+)(.*)$/i);
-  if (!matched) return { path };
-  const prefix = matched[1] || "/";
-  const suffix = matched[3] ? `?${matched[3].replace(/^[?&]/, "")}` : "";
-  const earlyData = Number(matched[2]);
-  return {
-    path: `${prefix}${suffix}` || "/",
-    ...(earlyData > 0 ? { earlyData } : {}),
-  };
-}
-
 function normalizePath(path: string): string {
   if (!path) return "/";
   return path.startsWith("/") ? path : `/${path}`;
@@ -914,15 +899,15 @@ function parseMbps(value: unknown): number | undefined {
     return Math.round(value);
   }
   if (typeof value !== "string") return undefined;
-  const matched = value.trim().match(/^(\d+(?:\.\d+)?)\s*([kmg])?(bps|b)?$/i);
+  const matched = value.trim().match(/^(\d+(?:\.\d+)?)\s*([kmg])?(bps|Bps|B|b)?$/i);
   if (!matched) return undefined;
   const amount = Number(matched[1]);
   const unit = (matched[2] || "").toLowerCase();
-  const kind = (matched[3] || "").toLowerCase();
-  if (!unit && !kind) return amount > 0 ? Math.round(amount) : undefined;
+  const rawSuffix = matched[3] || "";
+  if (!unit && !rawSuffix) return amount > 0 ? Math.round(amount) : undefined;
   const exp = unit === "k" ? 1 : unit === "m" ? 2 : unit === "g" ? 3 : 0;
   let bits = amount * 1000 ** exp;
-  if (kind === "b") bits *= 8;
+  if (rawSuffix.startsWith("B")) bits *= 8;
   const mbps = bits / 1_000_000;
   if (!(mbps > 0)) return undefined;
   return Math.round(mbps);
@@ -948,8 +933,10 @@ function headerHost(headers: unknown): string | undefined {
   if (!record) return undefined;
   for (const [key, value] of Object.entries(record)) {
     if (key.toLowerCase() !== "host") continue;
-    const host = Array.isArray(value) ? scalarString(value[0]) : scalarString(value);
-    return host || undefined;
+    const hosts = Array.isArray(value)
+      ? value.map((v) => scalarString(v)).filter(Boolean)
+      : [scalarString(value)].filter(Boolean);
+    return hosts.length > 0 ? hosts.join(",") : undefined;
   }
   return undefined;
 }
@@ -1011,7 +998,9 @@ function scalarString(value: unknown): string {
 function field(source: Record<string, unknown>, ...keys: string[]): unknown {
   for (const key of keys) {
     const value = source[key];
-    if (value !== undefined && value !== null) return value;
+    if (value !== undefined && value !== null && (typeof value !== "string" || value.trim() !== "")) {
+      return value;
+    }
   }
   return undefined;
 }

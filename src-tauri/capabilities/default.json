@@ -10,29 +10,6 @@
     "core:window:allow-close",
     "core:window:allow-minimize",
     "core:window:allow-set-focus",
-    "opener:default",
-    {
-      "identifier": "shell:allow-execute",
-      "allow": [
-        {
-          "name": "binaries/laynet-core",
-          "sidecar": true,
-          "args": true
-        }
-      ]
-    },
-    {
-      "identifier": "shell:allow-spawn",
-      "allow": [
-        {
-          "name": "binaries/laynet-core",
-          "sidecar": true,
-          "args": true
-        }
-      ]
-    },
-    "autostart:allow-enable",
-    "autostart:allow-disable",
     "autostart:allow-is-enabled",
     "clipboard-manager:allow-read-text",
     "clipboard-manager:allow-write-text"

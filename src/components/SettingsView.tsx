@@ -14,8 +14,9 @@ import { useTelemetryStore } from "../store/useTelemetryStore";
 import type { ClashConnection, Hy2BbrProfile } from "../types/proxy";
 
 function isRejectedConnection(conn: ClashConnection): boolean {
-  const lowerChains = conn.chains.map((c) => c.toLowerCase());
-  const lowerRule = `${conn.rule} ${conn.rulePayload}`.toLowerCase();
+  const chains = Array.isArray(conn.chains) ? conn.chains : [];
+  const lowerChains = chains.map((c) => c.toLowerCase());
+  const lowerRule = `${conn.rule ?? ""} ${conn.rulePayload ?? ""}`.toLowerCase();
   return (
     lowerChains.includes("reject") ||
     lowerChains.includes("block") ||
@@ -53,6 +54,7 @@ export function SettingsView() {
   const connected = useAppStore((s) => s.connected);
   const connecting = useAppStore((s) => s.connecting);
   const autostartEnabled = useAppStore((s) => s.autostartEnabled);
+  const autostartBusy = useAppStore((s) => s.autostartBusy);
   const toggleAutostart = useAppStore((s) => s.toggleAutostart);
   const autoRestoreConnect = useAppStore((s) => s.autoRestoreConnect);
   const setAutoRestoreConnect = useAppStore((s) => s.setAutoRestoreConnect);
@@ -88,9 +90,7 @@ export function SettingsView() {
     )?.label ?? null;
 
   const isAdmin = useAppStore((s) => s.isAdmin);
-  const setShowTunPrivilegeModal = useAppStore(
-    (s) => s.setShowTunPrivilegeModal,
-  );
+  const openElevationModal = useAppStore((s) => s.openElevationModal);
 
   const nodes = useAppStore((s) => s.nodes);
   const connections = useTelemetryStore((s) => s.connections);
@@ -111,21 +111,22 @@ export function SettingsView() {
     const q = filterText.trim().toLowerCase();
     if (!q) return connections;
     return connections.filter((c) => {
+      const chains = Array.isArray(c.chains) ? c.chains : [];
       const proc = extractProcessName(
-        c.metadata.processPath,
-        c.metadata.process,
+        c.metadata?.processPath,
+        c.metadata?.process,
       ).toLowerCase();
       const target = (
-        c.metadata.host ||
-        c.metadata.destinationIP ||
+        c.metadata?.host ||
+        c.metadata?.destinationIP ||
         ""
       ).toLowerCase();
-      const rule = `${c.rule} ${c.rulePayload}`.toLowerCase();
-      const chainLabels = c.chains
+      const rule = `${c.rule ?? ""} ${c.rulePayload ?? ""}`.toLowerCase();
+      const chainLabels = chains
         .map((ch) => resolveNodeDisplayName(nodes, ch, displayMap) ?? ch)
         .join(" ")
         .toLowerCase();
-      const rawChain = c.chains.join(" ").toLowerCase();
+      const rawChain = chains.join(" ").toLowerCase();
       const isRejected = isRejectedConnection(c);
       return (
         proc.includes(q) ||
@@ -154,8 +155,9 @@ export function SettingsView() {
       <div className="grid grid-cols-4 gap-2">
         <button
           type="button"
+          disabled={autostartBusy}
           onClick={() => void toggleAutostart()}
-          className="flex items-center justify-between rounded-[22px] bg-white px-3.5 py-2.5 text-left ring-1 ring-black/[0.04] transition hover:ring-black/[0.08] active:scale-[0.99] dark:bg-[#14171F] dark:ring-white/[0.06] cursor-pointer"
+          className="flex items-center justify-between rounded-[22px] bg-white px-3.5 py-2.5 text-left ring-1 ring-black/[0.04] transition hover:ring-black/[0.08] active:scale-[0.99] disabled:opacity-50 dark:bg-[#14171F] dark:ring-white/[0.06] cursor-pointer"
         >
           <span className="whitespace-nowrap text-xs font-semibold text-slate-800 dark:text-slate-100">
             开机自启
@@ -292,7 +294,7 @@ export function SettingsView() {
         <button
           type="button"
           onClick={() => {
-            if (!isAdmin) setShowTunPrivilegeModal(true);
+            if (!isAdmin) openElevationModal("admin-only");
           }}
           className="flex items-center justify-between rounded-[22px] bg-white px-3.5 py-2.5 text-left ring-1 ring-black/[0.04] transition hover:ring-black/[0.08] active:scale-[0.99] dark:bg-[#14171F] dark:ring-white/[0.06] cursor-pointer"
         >
@@ -550,14 +552,16 @@ export function SettingsView() {
             ) : (
               <div className="space-y-1 px-1">
                 {filteredConnections.map((conn) => {
+                  const chains = Array.isArray(conn.chains) ? conn.chains : [];
                   const proc = extractProcessName(
-                    conn.metadata.processPath,
-                    conn.metadata.process,
+                    conn.metadata?.processPath,
+                    conn.metadata?.process,
                   );
                   const host =
-                    conn.metadata.host || conn.metadata.destinationIP;
-                  const target = `${host}:${conn.metadata.destinationPort}`;
-                  const rawOutbound = conn.chains[0] || "direct";
+                    conn.metadata?.host || conn.metadata?.destinationIP || "-";
+                  const port = conn.metadata?.destinationPort;
+                  const target = port ? `${host}:${port}` : host;
+                  const rawOutbound = chains[0] || "direct";
                   const finalOutbound =
                     resolveNodeDisplayName(nodes, rawOutbound, displayMap) ??
                     rawOutbound;
@@ -565,7 +569,7 @@ export function SettingsView() {
                   const isDirect =
                     !isRejected &&
                     (rawOutbound.toLowerCase() === "direct" ||
-                      conn.chains.some((c) => c.toLowerCase() === "direct"));
+                      chains.some((c) => c.toLowerCase() === "direct"));
                   const ruleText = conn.rulePayload || conn.rule || "final";
 
                   return (

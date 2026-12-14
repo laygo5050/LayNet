@@ -77,8 +77,8 @@ test("package, tauri, and cargo versions stay in sync at 0.1.1", () => {
     hooks.indexOf("NSIS_HOOK_POSTINSTALL"),
     hooks.indexOf("NSIS_HOOK_PREUNINSTALL"),
   );
-  assert.match(uninstall, /schtasks\.exe \/Delete \/TN "LayNetService" \/F/);
-  assert.doesNotMatch(postInstall, /schtasks\.exe \/Delete/);
+  assert.match(uninstall, /\$\{If\}\s+\$UpdateMode\s+<>\s+1[\s\S]*schtasks\.exe"?\s+\/Delete\s+\/TN\s+"LayNetService"\s+\/F/);
+  assert.doesNotMatch(postInstall, /schtasks\.exe"?\s+\/Delete/);
 });
 
 test("core failure codes map to distinct prompts and never a ready-timeout", () => {

@@ -347,6 +347,7 @@ fn finish_quit(app: &AppHandle) {
         core.stop_owned_processes(StopReason::Shutdown, Some(app));
     }
     force_disable_system_proxy();
+    crate::proxy::notify_environment_change_sync();
     app.exit(0);
 }
 
@@ -378,7 +379,8 @@ fn confirm_release_on_quit() -> bool {
     {
         use std::ptr::null_mut;
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO,
+            MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_SETFOREGROUND, MB_TOPMOST,
+            MB_YESNO,
         };
         let title: Vec<u16> = "LayNet".encode_utf16().chain(std::iter::once(0)).collect();
         let text: Vec<u16> = "退出后断网保护会解除，本机恢复直连。要退出 LayNet 吗？"
@@ -390,7 +392,7 @@ fn confirm_release_on_quit() -> bool {
                 null_mut(),
                 text.as_ptr(),
                 title.as_ptr(),
-                MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
+                MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST,
             ) == IDYES
         }
     }
@@ -406,8 +408,12 @@ fn release_leak_guard_from_tray(app: &AppHandle) {
     };
     let core = core.inner().clone();
     let app = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let _ = core.release_leak_guard_with_app(&app);
+    tauri::async_runtime::spawn(async move {
+        if let Err(err) = core.release_leak_guard_with_app(&app).await {
+            core.set_pending_exit_error(format!("解除断网保护失败: {}", err));
+            let app_for_main = app.clone();
+            let _ = app.run_on_main_thread(move || show_main_window(&app_for_main));
+        }
     });
 }
 

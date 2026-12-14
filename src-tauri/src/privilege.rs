@@ -274,6 +274,34 @@ pub fn task_xml_utf16_le_bom(xml: &str) -> Vec<u8> {
     bytes
 }
 
+pub fn system32_exe(name: &str) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        PathBuf::from(root).join("System32").join(name)
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from(name)
+    }
+}
+
+pub fn powershell_exe() -> PathBuf {
+    #[cfg(windows)]
+    {
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        PathBuf::from(root)
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe")
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from("powershell.exe")
+    }
+}
+
 pub fn decode_schtasks_output(bytes: &[u8]) -> String {
     if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
         let units: Vec<u16> = bytes[2..]
@@ -282,7 +310,49 @@ pub fn decode_schtasks_output(bytes: &[u8]) -> String {
             .collect();
         return String::from_utf16_lossy(&units);
     }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.to_string();
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Globalization::{MultiByteToWideChar, CP_OEMCP};
+        if !bytes.is_empty() && bytes.len() <= i32::MAX as usize {
+            unsafe {
+                let needed = MultiByteToWideChar(
+                    CP_OEMCP,
+                    0,
+                    bytes.as_ptr(),
+                    bytes.len() as i32,
+                    null_mut(),
+                    0,
+                );
+                if needed > 0 {
+                    let mut wide = vec![0u16; needed as usize];
+                    let written = MultiByteToWideChar(
+                        CP_OEMCP,
+                        0,
+                        bytes.as_ptr(),
+                        bytes.len() as i32,
+                        wide.as_mut_ptr(),
+                        needed,
+                    );
+                    if written > 0 {
+                        return String::from_utf16_lossy(&wide[..written as usize]);
+                    }
+                }
+            }
+        }
+    }
     String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn unescape_xml_text(value: &str) -> String {
+    value
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
 }
 
 pub fn task_command_from_query_xml(text: &str) -> Option<String> {
@@ -294,7 +364,7 @@ pub fn task_command_from_query_xml(text: &str) -> Option<String> {
     if value.is_empty() {
         None
     } else {
-        Some(value.to_string())
+        Some(unescape_xml_text(value))
     }
 }
 
@@ -421,7 +491,60 @@ fn real_autostart_is_stub() -> bool {
     }
 }
 
+#[cfg(all(windows, not(test)))]
+fn current_process_sid_string() -> Option<String> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    unsafe {
+        let mut token = null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return None;
+        }
+        let mut needed = 0u32;
+        GetTokenInformation(token, TokenUser, null_mut(), 0, &mut needed);
+        if needed == 0 {
+            CloseHandle(token);
+            return None;
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let ok = GetTokenInformation(
+            token,
+            TokenUser,
+            buf.as_mut_ptr() as *mut _,
+            needed,
+            &mut needed,
+        );
+        CloseHandle(token);
+        if ok == 0 {
+            return None;
+        }
+        let token_user = &*(buf.as_ptr() as *const TOKEN_USER);
+        let mut sid_ptr: *mut u16 = null_mut();
+        if ConvertSidToStringSidW(token_user.User.Sid, &mut sid_ptr) == 0 || sid_ptr.is_null() {
+            return None;
+        }
+        let mut len = 0usize;
+        while *sid_ptr.add(len) != 0 {
+            len += 1;
+        }
+        let sid = String::from_utf16_lossy(std::slice::from_raw_parts(sid_ptr, len));
+        LocalFree(sid_ptr as _);
+        if sid.trim().is_empty() {
+            None
+        } else {
+            Some(sid)
+        }
+    }
+}
+
 pub fn current_task_user() -> String {
+    #[cfg(all(windows, not(test)))]
+    if let Some(sid) = current_process_sid_string() {
+        return sid;
+    }
     let user = std::env::var("USERNAME").unwrap_or_default();
     let domain = std::env::var("USERDOMAIN").unwrap_or_default();
     if user.is_empty() {
@@ -553,14 +676,34 @@ fn windows_autostart_facts() -> Result<AutostartFacts, String> {
 
 #[cfg(all(windows, not(test)))]
 fn windows_create_task(xml: &str) -> Result<(), String> {
+    use std::fs::OpenOptions;
+    use std::io::Write;
     use std::time::{SystemTime, UNIX_EPOCH};
+
     let bytes = task_xml_utf16_le_bom(xml);
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_nanos())
         .unwrap_or(0);
-    let path = autostart_xml_temp_path(&std::env::temp_dir(), std::process::id(), nonce);
-    std::fs::write(&path, &bytes).map_err(|_| "无法写入计划任务 XML".to_string())?;
+    // 优先在受保护的安装目录创建 XML（`LayNetService` 仅在 Program Files 下提权创建），避免 %TEMP% TOCTOU
+    let candidate_dirs = [
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf)),
+        Some(std::env::temp_dir()),
+    ];
+    let mut written_path: Option<PathBuf> = None;
+    for dir in candidate_dirs.into_iter().flatten() {
+        let path = autostart_xml_temp_path(&dir, std::process::id(), nonce);
+        if let Ok(mut file) = OpenOptions::new().write(true).create_new(true).open(&path) {
+            if file.write_all(&bytes).is_ok() {
+                written_path = Some(path);
+                break;
+            }
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    let path = written_path.ok_or_else(|| "无法写入计划任务 XML".to_string())?;
     let path_text = path.display().to_string();
     let args = schtasks_create_args(&path_text);
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -582,6 +725,19 @@ fn windows_query_task_command() -> Result<Option<String>, String> {
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let output = run_schtasks(&arg_refs)?;
     if !output.status.success() {
+        let combined = format!(
+            "{} {}",
+            decode_schtasks_output(&output.stderr),
+            decode_schtasks_output(&output.stdout)
+        );
+        let lower = combined.to_ascii_lowercase();
+        if lower.contains("access is denied")
+            || lower.contains("access denied")
+            || lower.contains("0x80070005")
+            || combined.contains("拒绝访问")
+        {
+            return Ok(Some(String::new()));
+        }
         return Ok(None);
     }
     let text = decode_schtasks_output(&output.stdout);
@@ -626,8 +782,7 @@ fn windows_delete_task_elevated() -> Result<(), String> {
 
 #[cfg(all(windows, not(test)))]
 fn schtasks_exe() -> PathBuf {
-    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
-    PathBuf::from(root).join("System32").join("schtasks.exe")
+    system32_exe("schtasks.exe")
 }
 
 #[cfg(all(windows, not(test)))]
@@ -700,7 +855,9 @@ fn windows_enable_run_key(command: &str) -> Result<(), String> {
 fn windows_disable_run_key() -> Result<(), String> {
     use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
     delete_run_value(HKEY_CURRENT_USER)?;
-    let _ = delete_run_value(HKEY_LOCAL_MACHINE);
+    if reg_value_exists(HKEY_LOCAL_MACHINE, RUN_KEY, RUN_VALUE_NAME).unwrap_or(false) {
+        delete_run_value(HKEY_LOCAL_MACHINE)?;
+    }
     Ok(())
 }
 
@@ -738,8 +895,12 @@ fn delete_run_value(root: windows_sys::Win32::System::Registry::HKEY) -> Result<
     let name = to_wide(RUN_VALUE_NAME);
     unsafe {
         let mut key = null_mut();
-        if RegOpenKeyExW(root, subkey.as_ptr(), 0, KEY_SET_VALUE, &mut key) != 0 {
-            return Ok(());
+        let open_code = RegOpenKeyExW(root, subkey.as_ptr(), 0, KEY_SET_VALUE, &mut key);
+        if open_code != 0 {
+            if open_code == 2 {
+                return Ok(());
+            }
+            return Err("无法删除开机自启 Run 项".to_string());
         }
         let code = RegDeleteValueW(key, name.as_ptr());
         RegCloseKey(key);
@@ -1329,6 +1490,15 @@ mod tests {
             real_autostart_system_calls(),
             0,
             "fake autostart flow invoked the real executor"
+        );
+    }
+
+    #[test]
+    fn query_xml_unescapes_entities() {
+        let xml = r#"<Task><Actions><Exec><Command>&quot;C:\Program Files\LayNet &amp; Co\laynet.exe&quot;</Command></Exec></Actions></Task>"#;
+        assert_eq!(
+            task_command_from_query_xml(xml).as_deref(),
+            Some(r#""C:\Program Files\LayNet & Co\laynet.exe""#)
         );
     }
 }

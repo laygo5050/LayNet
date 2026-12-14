@@ -153,9 +153,7 @@ export function EnvView() {
   const effectiveConfigVersion = useAppStore((s) => s.effectiveConfigVersion);
   const setDnsLeakProtection = useAppStore((s) => s.setDnsLeakProtection);
   const isAdmin = useAppStore((s) => s.isAdmin);
-  const setShowTunPrivilegeModal = useAppStore(
-    (s) => s.setShowTunPrivilegeModal,
-  );
+  const openElevationModal = useAppStore((s) => s.openElevationModal);
   const setActiveTab = useAppStore((s) => s.setActiveTab);
   const systemEnvBackup = useAppStore((s) => s.systemEnvBackup);
   const setSystemEnvBackup = useAppStore((s) => s.setSystemEnvBackup);
@@ -216,12 +214,14 @@ export function EnvView() {
     useState<NetworkQualitySummary | null>(null);
 
   // P1-2 双栈与多源时钟交叉校验状态
+  const dualStackSeqRef = useRef(0);
   const [dualStackLoading, setDualStackLoading] = useState(false);
   const [dualStackResult, setDualStackResult] =
     useState<DualStackProbeResult | null>(null);
   const [clockCrossLoading, setClockCrossLoading] = useState(false);
   const [clockCrossResult, setClockCrossResult] =
     useState<ClockCrossCheckResult | null>(null);
+  const [geoCrossChecking, setGeoCrossChecking] = useState(false);
 
   // P1-4 脱敏诊断报告预览弹窗
   const [showReportModal, setShowReportModal] = useState(false);
@@ -369,6 +369,9 @@ export function EnvView() {
     coordinatorRef.current.invalidate();
     qualityAbortRef.current?.abort();
     qualityAbortRef.current = null;
+    dualStackSeqRef.current += 1;
+    setDualStackLoading(false);
+    setClockCrossLoading(false);
     setQualityTesting(false);
     setQualitySamples([]);
     setQualitySummary(null);
@@ -446,6 +449,7 @@ export function EnvView() {
   const handleRunDualStackAndClock = async () => {
     if (!connected || dualStackLoading || clockCrossLoading) return;
     const boundContext = probeContextKey;
+    const seq = ++dualStackSeqRef.current;
     setDualStackLoading(true);
     setClockCrossLoading(true);
     try {
@@ -454,17 +458,14 @@ export function EnvView() {
           connected,
           tunMode,
           sysProxy,
-          ingress: !isTauriRuntime()
-            ? "browser_fetch"
-            : tunMode
-              ? "tun"
-              : "local_http_proxy",
+          ingress: !isTauriRuntime() ? "browser_fetch" : "local_http_proxy",
           isStale: () => qualityContextRef.current !== boundContext,
         }),
         probeClockCrossCheck({ connected }),
       ]);
       if (
         mountedRef.current &&
+        seq === dualStackSeqRef.current &&
         qualityContextRef.current === boundContext &&
         !ds.discarded
       ) {
@@ -472,7 +473,7 @@ export function EnvView() {
         setClockCrossResult(clk);
       }
     } finally {
-      if (mountedRef.current) {
+      if (mountedRef.current && seq === dualStackSeqRef.current) {
         setDualStackLoading(false);
         setClockCrossLoading(false);
       }
@@ -481,6 +482,36 @@ export function EnvView() {
 
   const sanitizedReportJson = useMemo(() => {
     if (!showReportModal) return "";
+    const checklist = buildProtectionChecklist({
+      connected,
+      tunMode,
+      sysProxy,
+      leakGuardEnabled: leakGuard,
+      leakGuardArmed,
+      leakGuardIntercepting,
+      exitLock,
+      selectedOutbound,
+      nodes,
+      autostartEnabled,
+      autostartScheduledTask,
+      portable: portableBuild,
+    });
+    const displayLanguage =
+      report?.displayLanguageMatch === true
+        ? "matched"
+        : report?.displayLanguageMatch === false
+          ? "mismatched"
+          : "unknown";
+    const physicalIpv6 =
+      connected && tunMode
+        ? "tun_intercepted"
+        : (localEnv?.physicalIpv6 ?? "unknown");
+    const geoCrossStatus =
+      geoCrossCheck?.status === "consistent" ||
+      geoCrossCheck?.status === "conflict" ||
+      geoCrossCheck?.status === "insufficient"
+        ? geoCrossCheck.status
+        : "not_run";
     const rep = buildSanitizedDiagnosticReport({
       connected,
       effectivePolicy,
@@ -504,6 +535,18 @@ export function EnvView() {
       monitoringStartedAt,
       eventCounts,
       networkEvents,
+      posture: {
+        leakGuard: checklist.leakGuard,
+        exitLock: checklist.exitLock,
+        intercepting: Boolean(leakGuardIntercepting),
+        displayLanguage,
+        autoTimezone: localEnv?.autoTimezone ?? "unknown",
+        locationConsent: localEnv?.locationConsent ?? "unknown",
+        physicalIpv6,
+        geoCrossCheck: geoCrossStatus,
+        geoCrossCheckSources: geoCrossCheck?.successCount ?? 0,
+        startupRecovery: checklist.startupRecovery,
+      },
     });
     return JSON.stringify(rep, null, 2);
   }, [
@@ -526,6 +569,17 @@ export function EnvView() {
     monitoringStartedAt,
     eventCounts,
     networkEvents,
+    leakGuard,
+    leakGuardArmed,
+    leakGuardIntercepting,
+    exitLock,
+    selectedOutbound,
+    nodes,
+    autostartEnabled,
+    autostartScheduledTask,
+    portableBuild,
+    localEnv,
+    geoCrossCheck,
   ]);
 
   const ensureBackup = (baseline: SystemEnvInfo) => {
@@ -677,6 +731,8 @@ export function EnvView() {
         fallbackSuccess,
       });
       pushToast(toast.type, toast.message);
+    } catch (err) {
+      pushToast("error", formatErrorMessage(err));
     } finally {
       if (mountedRef.current) {
         setBusyAction(null);
@@ -749,6 +805,8 @@ export function EnvView() {
       } else {
         pushToast("error", `还原未完全成功：${errors.join("；")}`);
       }
+    } catch (err) {
+      pushToast("error", formatErrorMessage(err));
     } finally {
       if (mountedRef.current) {
         setBusyAction(null);
@@ -778,8 +836,11 @@ export function EnvView() {
   };
 
   const canFixAny = useMemo(
-    () => getApplicableManualFixes(report, "fix-all").hasAny,
-    [report],
+    () =>
+      getApplicableManualFixes(report, "fix-all", {
+        dnsLeakProtectionEnabled: dnsLeakProtection,
+      }).hasAny,
+    [report, dnsLeakProtection],
   );
 
   const browserLabel = localEnv?.detectedBrowser ?? "浏览器";
@@ -917,7 +978,7 @@ export function EnvView() {
           </div>
           <button
             type="button"
-            onClick={() => setShowTunPrivilegeModal(true)}
+            onClick={() => openElevationModal("admin-only")}
             className="shrink-0 rounded-full bg-amber-500 px-3 py-1 text-[11px] font-semibold text-white transition hover:bg-amber-600 cursor-pointer"
           >
             去提权
@@ -1074,7 +1135,9 @@ export function EnvView() {
                 ? "TUN"
                 : list.takeover === "system_proxy"
                   ? "仅系统代理。不读取系统代理的程序和 UDP 不受接管"
-                  : "未连接";
+                  : list.takeover === "local_only"
+                    ? "仅本地入站 (127.0.0.1:7890)。未配置该端口的程序不受接管"
+                    : "未连接";
             const guard =
               list.leakGuard === "armed"
                 ? "已武装"
@@ -1135,10 +1198,19 @@ export function EnvView() {
                     : "尚未核对"}
               <button
                 type="button"
-                onClick={() => void runGeoCrossCheck()}
-                className="ml-2 rounded-full bg-slate-100 px-2 py-0.5 font-semibold text-slate-600 dark:bg-white/[0.06]"
+                disabled={!connected || geoCrossChecking}
+                onClick={async () => {
+                  if (geoCrossChecking) return;
+                  setGeoCrossChecking(true);
+                  try {
+                    await runGeoCrossCheck();
+                  } finally {
+                    if (mountedRef.current) setGeoCrossChecking(false);
+                  }
+                }}
+                className="ml-2 rounded-full bg-slate-100 px-2 py-0.5 font-semibold text-slate-600 disabled:opacity-50 dark:bg-white/[0.06] dark:text-slate-300 cursor-pointer"
               >
-                手动核对
+                {geoCrossChecking ? "核对中..." : "手动核对"}
               </button>
             </div>
           </div>

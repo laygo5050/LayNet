@@ -385,6 +385,69 @@ pub fn disarm() -> Result<(), String> {
     }
 }
 
+/// 供 PanicHook 使用的非阻塞解除：若 `engine_slot` 已被当前或其它线程持有，
+/// 跳过显式关闭，让进程立即 abort 由操作系统回收动态 WFP 会话。
+pub fn try_disarm() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use wfp::FwpmEngineClose0;
+        let Ok(mut slot) = engine_slot().try_lock() else {
+            return Ok(());
+        };
+        if slot.handle == 0 {
+            return Ok(());
+        }
+        let handle = slot.handle as windows_sys::Win32::Foundation::HANDLE;
+        slot.handle = 0;
+        slot.filter_ids.clear();
+        let code = unsafe { FwpmEngineClose0(handle) };
+        if code != 0 && !is_stale_wfp_error(code) {
+            return Err(map_engine_error(code));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(())
+    }
+}
+
+#[allow(dead_code)]
+pub fn is_armed() -> bool {
+    #[cfg(windows)]
+    {
+        engine_slot()
+            .lock()
+            .map(|slot| slot.handle != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+#[cfg(windows)]
+fn is_stale_wfp_error(code: u32) -> bool {
+    const ERROR_INVALID_HANDLE: u32 = 6;
+    const RPC_S_SERVER_UNAVAILABLE: u32 = 1722;
+    const RPC_S_CALL_FAILED: u32 = 1726;
+    const RPC_S_CALL_FAILED_DNE: u32 = 1727;
+    const FWP_E_SESSION_ABORTED: u32 = 0x8032_0001;
+    const FWP_E_INVALID_HANDLE: u32 = 0x8032_0012;
+    const FWP_E_NEVER_COMMITTED: u32 = 0x8032_0013;
+    matches!(
+        code,
+        ERROR_INVALID_HANDLE
+            | RPC_S_SERVER_UNAVAILABLE
+            | RPC_S_CALL_FAILED
+            | RPC_S_CALL_FAILED_DNE
+            | FWP_E_SESSION_ABORTED
+            | FWP_E_INVALID_HANDLE
+            | FWP_E_NEVER_COMMITTED
+    )
+}
+
 #[cfg(not(windows))]
 fn install_plan(_plan: &LeakGuardPlan, _core_exe: &Path) -> Result<(), String> {
     Ok(())
@@ -435,76 +498,118 @@ fn install_plan(plan: &LeakGuardPlan, core_exe: &Path) -> Result<(), String> {
         .lock()
         .map_err(|_| "leak_guard_lock".to_string())?;
 
-    if slot.handle == 0 {
-        let mut session: FWPM_SESSION0 = unsafe { std::mem::zeroed() };
-        session.flags = FWPM_SESSION_FLAG_DYNAMIC;
-        let mut handle: HANDLE = null_mut();
-        let code = unsafe {
-            FwpmEngineOpen0(
-                null(),
-                RPC_C_AUTHN_WINNT,
-                null(),
-                &session,
-                &mut handle,
-            )
-        };
-        if code != 0 {
-            return Err(map_engine_error(code));
-        }
-        slot.handle = handle as usize;
-        if let Err(error) = add_base_objects(handle, PROVIDER_GUID, SUBLAYER_GUID) {
-            unsafe {
-                FwpmEngineClose0(handle);
+    let mut retried_stale = false;
+    loop {
+        let opened_now = slot.handle == 0;
+        if opened_now {
+            let mut session: FWPM_SESSION0 = unsafe { std::mem::zeroed() };
+            session.flags = FWPM_SESSION_FLAG_DYNAMIC;
+            let mut handle: HANDLE = null_mut();
+            let code = unsafe {
+                FwpmEngineOpen0(
+                    null(),
+                    RPC_C_AUTHN_WINNT,
+                    null(),
+                    &session,
+                    &mut handle,
+                )
+            };
+            if code != 0 {
+                return Err(map_engine_error(code));
             }
-            slot.handle = 0;
-            return Err(error);
+            slot.handle = handle as usize;
+            if let Err(error) = add_base_objects(handle, PROVIDER_GUID, SUBLAYER_GUID) {
+                unsafe {
+                    FwpmEngineClose0(handle);
+                }
+                slot.handle = 0;
+                return Err(error);
+            }
+            let _ = FWP_E_ALREADY_EXISTS;
         }
-        let _ = FWP_E_ALREADY_EXISTS;
-    }
 
-    let handle = slot.handle as windows_sys::Win32::Foundation::HANDLE;
-    let app_id = app_id_from_path(core_exe)?;
-    let begin = unsafe { FwpmTransactionBegin0(handle, 0) };
-    if begin != 0 {
-        free_app_id(app_id);
-        return Err(map_engine_error(begin));
-    }
+        let handle = slot.handle as windows_sys::Win32::Foundation::HANDLE;
+        let close_if_opened = |slot: &mut EngineSlot| {
+            if opened_now && slot.handle != 0 {
+                unsafe {
+                    FwpmEngineClose0(slot.handle as windows_sys::Win32::Foundation::HANDLE);
+                }
+                slot.handle = 0;
+                slot.filter_ids.clear();
+            }
+        };
 
-    let mut new_ids = Vec::with_capacity(plan.filters.len());
-    let add_result = (|| {
-        for spec in &plan.filters {
-            let id = add_one_filter(handle, spec, SUBLAYER_GUID, app_id)?;
-            new_ids.push(id);
+        let app_id = match app_id_from_path(core_exe) {
+            Ok(id) => id,
+            Err(err) => {
+                close_if_opened(&mut slot);
+                return Err(err);
+            }
+        };
+        let begin = unsafe { FwpmTransactionBegin0(handle, 0) };
+        if begin != 0 {
+            free_app_id(app_id);
+            if !opened_now && !retried_stale && is_stale_wfp_error(begin) {
+                unsafe {
+                    FwpmEngineClose0(handle);
+                }
+                slot.handle = 0;
+                slot.filter_ids.clear();
+                retried_stale = true;
+                continue;
+            }
+            close_if_opened(&mut slot);
+            return Err(map_engine_error(begin));
         }
-        Ok::<(), String>(())
-    })();
 
-    if let Err(error) = add_result {
-        unsafe {
-            FwpmTransactionAbort0(handle);
-        }
-        free_app_id(app_id);
-        return Err(error);
-    }
+        let mut new_ids = Vec::with_capacity(plan.filters.len());
+        let add_result = (|| {
+            for spec in &plan.filters {
+                let id = add_one_filter(handle, spec, SUBLAYER_GUID, app_id)?;
+                new_ids.push(id);
+            }
+            Ok::<(), String>(())
+        })();
 
-    for id in &slot.filter_ids {
-        let deleted = unsafe { FwpmFilterDeleteById0(handle, *id) };
-        if deleted != 0 && deleted != 0x8032_0003 {
+        if let Err(error) = add_result {
             unsafe {
                 FwpmTransactionAbort0(handle);
             }
             free_app_id(app_id);
-            return Err(map_engine_error(deleted));
+            close_if_opened(&mut slot);
+            return Err(error);
         }
-    }
 
-    let committed = unsafe { FwpmTransactionCommit0(handle) };
-    free_app_id(app_id);
-    if committed != 0 {
-        return Err(map_engine_error(committed));
+        for id in &slot.filter_ids {
+            let deleted = unsafe { FwpmFilterDeleteById0(handle, *id) };
+            if deleted != 0 && deleted != 0x8032_0003 {
+                unsafe {
+                    FwpmTransactionAbort0(handle);
+                }
+                free_app_id(app_id);
+                close_if_opened(&mut slot);
+                return Err(map_engine_error(deleted));
+            }
+        }
+
+        let committed = unsafe { FwpmTransactionCommit0(handle) };
+        free_app_id(app_id);
+        if committed != 0 {
+            if !opened_now && !retried_stale && is_stale_wfp_error(committed) {
+                unsafe {
+                    FwpmEngineClose0(handle);
+                }
+                slot.handle = 0;
+                slot.filter_ids.clear();
+                retried_stale = true;
+                continue;
+            }
+            close_if_opened(&mut slot);
+            return Err(map_engine_error(committed));
+        }
+        slot.filter_ids = new_ids;
+        return Ok(());
     }
-    slot.filter_ids = new_ids;
-    Ok(())
 }
 
 #[cfg(windows)]
@@ -791,13 +896,13 @@ fn disarm_windows() -> Result<(), String> {
     slot.handle = 0;
     slot.filter_ids.clear();
     let code = unsafe { FwpmEngineClose0(handle) };
-    if code != 0 {
+    if code != 0 && !is_stale_wfp_error(code) {
         return Err(map_engine_error(code));
     }
     Ok(())
 }
 
-/// 解析 `proxy` 选择组。锁定出口时要求 tag 就在候选里，不能回退到 default。
+/// 解析 `proxy` 选择组。锁定出口时要求 tag 就在候选里，且对应出站必须是具体代理出站。
 pub fn selector_contains_tag(config_json: &str, tag: &str) -> bool {
     let Ok(value) = serde_json::from_str::<Value>(config_json) else {
         return false;
@@ -824,6 +929,31 @@ pub fn validate_exit_lock(config_json: &str, selected_tag: Option<&str>) -> Resu
     }
     if !selector_contains_tag(config_json, tag) {
         return Err("exit_lock_missing_tag".to_string());
+    }
+    let Ok(value) = serde_json::from_str::<Value>(config_json) else {
+        return Err("exit_lock_missing_tag".to_string());
+    };
+    let Some(outbounds) = value.get("outbounds").and_then(|item| item.as_array()) else {
+        return Err("exit_lock_missing_tag".to_string());
+    };
+    let Some(target) = outbounds
+        .iter()
+        .find(|item| item.get("tag").and_then(|name| name.as_str()) == Some(tag))
+    else {
+        return Err("exit_lock_invalid_outbound".to_string());
+    };
+    let kind = target
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if kind.is_empty()
+        || matches!(
+            kind,
+            "direct" | "selector" | "urltest" | "block" | "dns"
+        )
+    {
+        return Err("exit_lock_invalid_outbound".to_string());
     }
     Ok(())
 }
@@ -925,10 +1055,14 @@ mod tests {
 
     #[test]
     fn exit_lock_requires_a_concrete_selector_member() {
-        let config = r#"{"outbounds":[{"type":"selector","tag":"proxy","outbounds":["auto","node-a","direct"],"default":"node-a"}]}"#;
+        let config = r#"{"outbounds":[{"type":"selector","tag":"proxy","outbounds":["auto","node-a","fake-direct","direct"],"default":"node-a"},{"type":"trojan","tag":"node-a"},{"type":"direct","tag":"fake-direct"}]}"#;
         assert!(validate_exit_lock(config, Some("node-a")).is_ok());
         assert!(validate_exit_lock(config, Some("auto")).is_err());
         assert!(validate_exit_lock(config, Some("direct")).is_err());
+        assert_eq!(
+            validate_exit_lock(config, Some("fake-direct")),
+            Err("exit_lock_invalid_outbound".to_string())
+        );
         assert!(validate_exit_lock(config, Some("missing")).is_err());
         assert!(validate_exit_lock(config, None).is_err());
     }

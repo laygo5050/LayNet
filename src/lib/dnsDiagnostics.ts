@@ -116,20 +116,15 @@ function ruleApplies(rule: DnsRuleRecord, query: DnsWalkQuery): boolean {
   if (typeof rule.clash_mode === "string" && rule.clash_mode !== query.routingMode) {
     return false;
   }
-  if (Array.isArray(rule.domain) && !domainMatchesList(query.domain, rule.domain, "exact")) {
-    return false;
-  }
-  if (
-    Array.isArray(rule.domain_suffix) &&
-    !domainMatchesList(query.domain, rule.domain_suffix, "suffix")
-  ) {
-    return false;
-  }
-  if (
-    Array.isArray(rule.domain_keyword) &&
-    !domainMatchesList(query.domain, rule.domain_keyword, "keyword")
-  ) {
-    return false;
+  const hasDomain = Array.isArray(rule.domain);
+  const hasSuffix = Array.isArray(rule.domain_suffix);
+  const hasKeyword = Array.isArray(rule.domain_keyword);
+  if (hasDomain || hasSuffix || hasKeyword) {
+    const matched =
+      (hasDomain && domainMatchesList(query.domain, rule.domain!, "exact")) ||
+      (hasSuffix && domainMatchesList(query.domain, rule.domain_suffix!, "suffix")) ||
+      (hasKeyword && domainMatchesList(query.domain, rule.domain_keyword!, "keyword"));
+    if (!matched) return false;
   }
   if (typeof rule.rule_set === "string") {
     if (rule.rule_set === "geosite-private") return query.isPrivate;
@@ -247,7 +242,7 @@ export function explainEffectiveDnsStrategy(input: {
   } else if (unknownA.matchedClashMode === "global" && unknownA.server === "dns-remote") {
     unknownPublicA = hasCnProbe
       ? "dns-remote，全局代理先于国内探测"
-      : "dns-remote，全局代理先于国内探测";
+      : "dns-remote（全局代理直走远程解析）";
   } else if (unknownA.sawCnProbe && unknownA.server === "dns-remote") {
     unknownPublicA = "先执行 500 ms 国内探测，未命中国内地址后走远程解析";
   } else if (unknownA.server === "dns-remote") {
@@ -608,14 +603,39 @@ export function isFakeIpAddress(ip: string): boolean {
   const trimmed = ip.trim().toLowerCase();
   if (!trimmed) return false;
   // 198.19.0.0/16
-  if (/^198\.19\.\d{1,3}\.\d{1,3}$/.test(trimmed)) {
-    return true;
+  const v4 = trimmed.match(/^198\.19\.(\d{1,3})\.(\d{1,3})$/);
+  if (v4) {
+    const o3 = Number(v4[1]);
+    const o4 = Number(v4[2]);
+    return (
+      /^(0|[1-9]\d{0,2})$/.test(v4[1]!) &&
+      /^(0|[1-9]\d{0,2})$/.test(v4[2]!) &&
+      o3 <= 255 &&
+      o4 <= 255
+    );
   }
-  // 2001:2::/48
-  if (trimmed.startsWith("2001:2::") || trimmed.startsWith("2001:0002:")) {
-    return true;
+  // 2001:2::/48 (RFC 5952 canonical forms & expanded forms where first 3 hextets are 2001:0002:0000)
+  if (!trimmed.includes(":")) return false;
+  const halves = trimmed.split("::");
+  if (halves.length > 2) return false;
+  const parsePart = (part: string) => (part ? part.split(":") : []);
+  let groups: string[];
+  if (halves.length === 2) {
+    const left = parsePart(halves[0]!);
+    const right = parsePart(halves[1]!);
+    const missing = 8 - left.length - right.length;
+    if (missing <= 0) return false;
+    groups = [...left, ...Array<string>(missing).fill("0"), ...right];
+  } else {
+    groups = parsePart(trimmed);
+    if (groups.length !== 8) return false;
   }
-  return false;
+  if (!groups.every((g) => /^[0-9a-f]{1,4}$/.test(g))) return false;
+  return (
+    parseInt(groups[0]!, 16) === 0x2001 &&
+    parseInt(groups[1]!, 16) === 0x0002 &&
+    parseInt(groups[2]!, 16) === 0x0000
+  );
 }
 
 export interface ParsedSingBoxDnsLog {
@@ -635,15 +655,15 @@ export function parseSingBoxDnsLogLine(payload: string): ParsedSingBoxDnsLog {
   if (routeMatch) {
     return { kind: "match", resolverTag: routeMatch[1]!.trim() };
   }
-  const cachedMatch = payload.match(/dns:\s+cached\s+([^\s]+?)\.?\s+/i);
-  if (cachedMatch) {
-    return { kind: "cached", domain: cachedMatch[1]!.toLowerCase() };
-  }
   const exchangedMatch = payload.match(
-    /dns:\s+(?:exchanged|cached)\s+[A-Z]+\s+([^\s]+?)\.\s+/i,
+    /dns:\s+(?:exchanged|cached)\s+(?:A|AAAA|HTTPS|SVCB|CNAME|TXT|MX|NS|PTR|SRV|SOA)\s+([^\s]+?)\.\s+/i,
   );
   if (exchangedMatch) {
     return { kind: "exchanged", domain: exchangedMatch[1]!.toLowerCase() };
+  }
+  const cachedMatch = payload.match(/dns:\s+cached\s+([^\s]+?)\.?\s+/i);
+  if (cachedMatch) {
+    return { kind: "cached", domain: cachedMatch[1]!.toLowerCase() };
   }
   return { kind: "other" };
 }

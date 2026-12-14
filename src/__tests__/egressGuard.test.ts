@@ -7,12 +7,14 @@ import {
   buildProtectionChecklist,
   countAiSuiteActiveConnections,
   describeStartupRecovery,
+  describeTakeover,
 } from "../lib/egressGuard";
 import { parseSingleShareUri } from "../lib/uriParser";
 import {
   PERSIST_SCHEMA_VERSION,
   createAppStore,
   migratePersistedState,
+  type AppStoreDependencies,
 } from "../store/useAppStore";
 import type {
   ClashConnection,
@@ -56,7 +58,7 @@ function appliedRequests() {
   const stops: Array<{ releaseGuard?: boolean } | undefined> = [];
   let releaseToTray = 0;
   let showWindow = 0;
-  const deps = {
+  const deps: AppStoreDependencies = {
     storage: new MemoryStorage(),
     getLaunchContext: async () => launch(),
     applyLayNetCoreConfig: async (request: CoreApplyRequest) => {
@@ -515,6 +517,77 @@ test("toggleAutostart stays enabled when removing the task fails", async () => {
   assert.match(
     app.useStore.getState().toasts.map((toast) => toast.message).join("\n"),
     /仍为开启/,
+  );
+  app.dispose();
+});
+
+test("regression: syncTray sends unmasked sysProxy/tunMode, leak-guard-status syncs UI, setLeakGuard rolls back on error, and toggleSysProxy from TUN prompts", async () => {
+  const node = parseSingleShareUri(NODE_URI);
+  assert.ok(node);
+  const syncedPayloads: Array<{ connected: boolean; sysProxy: boolean; tunMode: boolean }> = [];
+  let leakHandler: ((payload: { armed?: boolean; intercepting?: boolean }) => void) | undefined;
+  const harness = appliedRequests();
+  harness.deps.syncTrayState = async (payload) => {
+    syncedPayloads.push({
+      connected: payload.connected,
+      sysProxy: payload.sysProxy,
+      tunMode: payload.tunMode,
+    });
+  };
+  harness.deps.subscribeTauriEvent = async <T>(
+    event: string,
+    cb: (payload: T) => void,
+  ) => {
+    if (event === "leak-guard-status") {
+      leakHandler = cb as unknown as (payload: { armed?: boolean; intercepting?: boolean }) => void;
+    }
+    return () => {};
+  };
+  harness.deps.setLeakGuardEnabled = async () => {
+    throw new Error("leak_guard_bfe_unavailable");
+  };
+
+  const app = createAppStore(harness.deps);
+  app.useStore.setState({
+    nodes: [node],
+    selectedOutbound: node.id,
+    sysProxy: true,
+    tunMode: true,
+    connected: false,
+  });
+  await app.useStore.getState().initializeApp();
+  assert.ok(syncedPayloads.length > 0);
+  const lastSync = syncedPayloads.at(-1)!;
+  assert.equal(lastSync.connected, false);
+  assert.equal(lastSync.sysProxy, true);
+  assert.equal(lastSync.tunMode, true);
+
+  if (!leakHandler) {
+    assert.fail("leak-guard-status listener should be registered");
+  }
+  leakHandler({ armed: true, intercepting: true });
+  assert.equal(app.useStore.getState().leakGuardArmed, true);
+  assert.equal(app.useStore.getState().leakGuardIntercepting, true);
+
+  // setLeakGuard rolls back preference on IPC failure
+  app.useStore.setState({ leakGuard: false });
+  await app.useStore.getState().setLeakGuard(true);
+  assert.equal(app.useStore.getState().leakGuard, false);
+  assert.match(app.useStore.getState().toasts.at(-1)?.message ?? "", /BFE/);
+
+  // toggleSysProxy("window") from TUN while armed prompts before disarming
+  app.useStore.setState({ connected: true, tunMode: true, sysProxy: false, leakGuardArmed: true });
+  await app.useStore.getState().toggleSysProxy("window");
+  assert.equal(app.useStore.getState().pendingProtection?.kind, "switch-to-sysproxy");
+  assert.equal(app.useStore.getState().tunMode, true);
+  await app.useStore.getState().confirmProtection("keep");
+  assert.equal(app.useStore.getState().tunMode, false);
+  assert.equal(app.useStore.getState().sysProxy, true);
+
+  // describeTakeover distinguishes local_only
+  assert.equal(
+    describeTakeover({ connected: true, tunMode: false, sysProxy: false }),
+    "local_only",
   );
   app.dispose();
 });

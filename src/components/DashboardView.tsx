@@ -28,6 +28,8 @@ import {
 } from "../lib/ruleConflicts";
 import { getNodeDisplayMap, resolveNodeDisplayName } from "../lib/uriParser";
 import {
+  confirmedRulesDraft,
+  rulesDraftEqual,
   useAppStore,
   visibleRulesDraft,
   type RulesSaveConfirmation,
@@ -139,6 +141,7 @@ export function DashboardView() {
     useState<RoutingConflictAnalysisResult | null>(null);
   const [pendingRulesConfirmation, setPendingRulesConfirmation] =
     useState<RulesSaveConfirmation | null>(null);
+  const [savingRules, setSavingRules] = useState(false);
 
   useEffect(() => {
     if (!showRulesModal) return;
@@ -230,39 +233,50 @@ export function DashboardView() {
   ];
 
   const commitSaveRules = async (confirmation?: RulesSaveConfirmation) => {
-    const status = await applyCustomRules(confirmation);
-    if (status === "needs_confirmation") {
-      const latest = useAppStore.getState();
-      const draft = visibleRulesDraft(latest);
-      const analysis = analyzeRoutingRuleConflicts({
-        ...draft,
-        routingMode: latest.routingMode,
-        selectedOutbound: latest.selectedOutbound,
-        tunMode: latest.tunMode,
-      });
-      setPendingRulesConfirmation({
-        ...draft,
-        routingMode: latest.routingMode,
-        selectedOutbound: latest.selectedOutbound,
-        tunMode: latest.tunMode,
-      });
-      setPendingConflictReview(analysis.hasIssues ? analysis : null);
-      return;
-    }
-    if (
-      status === "applied" ||
-      status === "saved_offline" ||
-      status === "unchanged"
-    ) {
-      setPendingConflictReview(null);
-      setPendingRulesConfirmation(null);
-      setShowRulesModal(false);
+    if (savingRules) return;
+    setSavingRules(true);
+    try {
+      const status = await applyCustomRules(confirmation);
+      if (status === "needs_confirmation") {
+        const latest = useAppStore.getState();
+        const draft = visibleRulesDraft(latest);
+        const analysis = analyzeRoutingRuleConflicts({
+          ...draft,
+          routingMode: latest.routingMode,
+          selectedOutbound: latest.selectedOutbound,
+          tunMode: latest.tunMode,
+        });
+        setPendingRulesConfirmation({
+          ...draft,
+          routingMode: latest.routingMode,
+          selectedOutbound: latest.selectedOutbound,
+          tunMode: latest.tunMode,
+        });
+        setPendingConflictReview(analysis.hasIssues ? analysis : null);
+        return;
+      }
+      if (
+        status === "applied" ||
+        status === "saved_offline" ||
+        status === "unchanged"
+      ) {
+        setPendingConflictReview(null);
+        setPendingRulesConfirmation(null);
+        setShowRulesModal(false);
+      }
+    } finally {
+      setSavingRules(false);
     }
   };
 
   const handleSaveRules = async () => {
+    if (savingRules) return;
     const latest = useAppStore.getState();
     const draft = visibleRulesDraft(latest);
+    if (rulesDraftEqual(draft, confirmedRulesDraft(latest))) {
+      await commitSaveRules();
+      return;
+    }
     const confirmation: RulesSaveConfirmation = {
       ...draft,
       routingMode: latest.routingMode,
@@ -283,7 +297,7 @@ export function DashboardView() {
       {/* 1. 顶部对称双栏 Bento 主区（左：居中雕塑感电源卡片；右：实时速率波形卡片，彻底消除留白断层） */}
       <div className="grid min-h-0 flex-1 grid-cols-12 gap-3">
         {/* 左侧主控圆心卡 (5列) */}
-        <div className="col-span-5 flex flex-col items-center justify-center rounded-[28px] bg-white px-5 py-5 text-center shadow-[0_2px_18px_rgba(15,23,42,0.03)] ring-1 ring-black/[0.04] dark:bg-[#14171F] dark:ring-white/[0.06]">
+        <div className="col-span-5 flex min-h-0 flex-col items-center justify-center overflow-y-auto rounded-[28px] bg-white px-5 py-4 text-center shadow-[0_2px_18px_rgba(15,23,42,0.03)] ring-1 ring-black/[0.04] dark:bg-[#14171F] dark:ring-white/[0.06]">
           <div className="relative flex items-center justify-center">
             {connected && (
               <span
@@ -368,9 +382,13 @@ export function DashboardView() {
               <p className="text-[11px] leading-relaxed text-amber-900 dark:text-amber-100">
                 {pendingProtection.kind === "disconnect" && pendingProtection.armed
                   ? "断开后可以选择继续拦截，或恢复直连。"
-                  : pendingProtection.kind === "disable-tun" && pendingProtection.armed
-                    ? "关闭后断网保护不再生效。"
-                    : "这些应用会改用本机网络，建议先退出应用。"}
+                  : pendingProtection.kind === "switch-to-sysproxy" && pendingProtection.armed
+                    ? "切换为系统代理后将关闭 TUN，断网保护不再生效。"
+                    : pendingProtection.kind === "disable-tun" && pendingProtection.armed
+                      ? "关闭后断网保护不再生效。"
+                      : pendingProtection.kind === "direct"
+                        ? "切到全局直连后，流量将不再经代理节点转发。"
+                        : "这些应用会改用本机网络，建议先退出应用。"}
                 {pendingProtection.aiHits > 0
                   ? ` 当前有 ${pendingProtection.aiHits} 条 AI 套件连接。`
                   : ""}
@@ -579,11 +597,11 @@ export function DashboardView() {
       <div className="grid grid-cols-3 gap-3">
         {/* 系统代理 */}
         <div
-          onClick={() => void toggleSysProxy()}
+          onClick={() => void toggleSysProxy("window")}
           role="button"
           tabIndex={0}
           onKeyDown={(e) => {
-            if (e.key === "Enter" || e.key === " ") void toggleSysProxy();
+            if (e.key === "Enter" || e.key === " ") void toggleSysProxy("window");
           }}
           className="flex items-center justify-between rounded-[24px] bg-white px-4 py-3 shadow-[0_2px_12px_rgba(15,23,42,0.02)] ring-1 ring-black/[0.04] transition hover:ring-black/[0.08] active:scale-[0.99] dark:bg-[#14171F] dark:ring-white/[0.06] cursor-pointer"
         >
@@ -872,8 +890,9 @@ export function DashboardView() {
                   </button>
                   <button
                     type="button"
+                    disabled={connecting || savingRules}
                     onClick={() => void commitSaveRules(pendingRulesConfirmation ?? undefined)}
-                    className="flex items-center gap-1.5 rounded-full bg-blue-600 px-4 py-2 text-xs font-semibold text-white shadow-sm shadow-blue-600/25 transition hover:bg-blue-500 active:scale-95 cursor-pointer"
+                    className="flex items-center gap-1.5 rounded-full bg-blue-600 px-4 py-2 text-xs font-semibold text-white shadow-sm shadow-blue-600/25 transition hover:bg-blue-500 active:scale-95 disabled:opacity-50 cursor-pointer"
                   >
                     <Check className="h-3.5 w-3.5" />
                     <span>继续应用</span>
@@ -962,8 +981,9 @@ export function DashboardView() {
                   </button>
                   <button
                     type="button"
+                    disabled={connecting || savingRules}
                     onClick={() => void handleSaveRules()}
-                    className="flex items-center gap-1.5 rounded-full bg-blue-600 px-4 py-2 text-xs font-semibold text-white shadow-sm shadow-blue-600/25 transition hover:bg-blue-500 active:scale-95 cursor-pointer"
+                    className="flex items-center gap-1.5 rounded-full bg-blue-600 px-4 py-2 text-xs font-semibold text-white shadow-sm shadow-blue-600/25 transition hover:bg-blue-500 active:scale-95 disabled:opacity-50 cursor-pointer"
                   >
                     <Check className="h-3.5 w-3.5" />
                     <span>

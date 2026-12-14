@@ -120,6 +120,7 @@ fn emergency_cleanup(core: Option<&CoreManager>, app: Option<&AppHandle>) {
         mgr.stop_owned_processes(StopReason::Shutdown, app);
     }
     force_disable_system_proxy();
+    crate::proxy::notify_environment_change_sync();
 }
 
 /// 安装全局 Rust PanicHook 防断网守卫（仅在取得单实例主进程资格后注册）
@@ -195,21 +196,24 @@ fn get_leak_guard_status(core: tauri::State<'_, CoreManager>) -> LeakGuardStatus
 }
 
 #[tauri::command]
-fn set_leak_guard_enabled(
+async fn set_leak_guard_enabled(
     app: AppHandle,
     core: tauri::State<'_, CoreManager>,
     enabled: bool,
 ) -> Result<LeakGuardStatusDto, String> {
     core.set_leak_guard_with_app(&app, enabled)
+        .await
         .map(leak_guard_dto)
 }
 
 #[tauri::command]
-fn release_leak_guard(
+async fn release_leak_guard(
     app: AppHandle,
     core: tauri::State<'_, CoreManager>,
 ) -> Result<LeakGuardStatusDto, String> {
-    core.release_leak_guard_with_app(&app).map(leak_guard_dto)
+    core.release_leak_guard_with_app(&app)
+        .await
+        .map(leak_guard_dto)
 }
 
 #[derive(Serialize)]
@@ -414,21 +418,28 @@ async fn fetch_raw_text(
         return Err("仅支持 http:// 或 https:// 订阅地址".to_string());
     }
     let use_local_proxy = core.is_running();
+    let forbid_direct_fallback =
+        use_local_proxy && (core.get_snapshot().exit_lock || core.leak_guard_armed());
 
     tauri::async_runtime::spawn_blocking(move || {
         #[cfg(windows)]
         {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SUB_FETCH_SEQ: AtomicU64 = AtomicU64::new(1);
+
             let run_curl = |via_proxy: bool| -> Result<RawTextResponse, String> {
+                let seq = SUB_FETCH_SEQ.fetch_add(1, Ordering::Relaxed);
                 let header_path = std::env::temp_dir().join(format!(
-                    "laynet-sub-headers-{}-{}.txt",
+                    "laynet-sub-headers-{}-{}-{}.txt",
                     std::process::id(),
                     std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_nanos())
-                        .unwrap_or(0)
+                        .unwrap_or(0),
+                    seq
                 ));
                 let header_arg = header_path.to_string_lossy().to_string();
-                let mut cmd = std::process::Command::new("curl.exe");
+                let mut cmd = std::process::Command::new(privilege::system32_exe("curl.exe"));
                 cmd.args([
                     "-sSLg",
                     "--fail",
@@ -450,11 +461,10 @@ async fn fetch_raw_text(
                 cmd.args(["--", &trimmed]);
                 cmd.creation_flags(CREATE_NO_WINDOW);
 
-                let out = cmd
-                    .output()
-                    .map_err(|e| format!("调用系统网络请求失败: {}", e))?;
+                let out = cmd.output();
                 let header_dump = fs::read_to_string(&header_path).unwrap_or_default();
                 let _ = fs::remove_file(&header_path);
+                let out = out.map_err(|e| format!("调用系统网络请求失败: {}", e))?;
                 if !out.status.success() {
                     let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
                     return Err(if err.is_empty() {
@@ -472,6 +482,9 @@ async fn fetch_raw_text(
             if use_local_proxy {
                 match run_curl(true) {
                     Ok(body) => Ok(body),
+                    Err(proxy_err) if forbid_direct_fallback => {
+                        Err(format!("订阅拉取失败（已锁定出口/断网保护，禁止直连回退）: {}", proxy_err))
+                    }
                     Err(_proxy_err) => run_curl(false)
                         .map_err(|direct_err| format!("订阅拉取失败: {}", direct_err)),
                 }
@@ -481,7 +494,7 @@ async fn fetch_raw_text(
         }
         #[cfg(not(windows))]
         {
-            let _ = (trimmed, use_local_proxy);
+            let _ = (trimmed, use_local_proxy, forbid_direct_fallback);
             Err("当前平台未启用原生拉取通道".to_string())
         }
     })
@@ -584,6 +597,7 @@ pub fn run() {
     // 必须在单实例锁、窗口和托盘之前处理。安装器用它复位代理，不能把第二次启动当成已有实例。
     if is_release_proxy_request(&args) {
         let _ = release_laynet_system_proxy(7890);
+        crate::proxy::notify_environment_change_sync();
         std::process::exit(0);
     }
     let is_silent = args.iter().any(|a| a == "--silent");

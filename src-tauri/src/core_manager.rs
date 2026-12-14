@@ -379,7 +379,7 @@ pub fn is_verified_laynet_orphan(
         false
     };
 
-    let exe_match = exe_norm
+    let exe_exact_match = exe_norm
         .as_deref()
         .map(|actual| {
             expected_exe_paths
@@ -387,8 +387,10 @@ pub fn is_verified_laynet_orphan(
                 .map(|p| normalize_path_cmp(&p.to_string_lossy()))
                 .any(|expected| !expected.is_empty() && actual == expected)
         })
-        .unwrap_or(false)
-        && looks_like_run;
+        .unwrap_or(false);
+
+    let exe_match = exe_exact_match
+        && (looks_like_run || (proc_info.command_line.is_none() && !looks_like_check));
 
     let pid_match = recorded_pid == Some(proc_info.pid) && !looks_like_check;
 
@@ -956,7 +958,7 @@ fn is_pid_alive_os(pid: u32) -> bool {
     unsafe {
         let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
         if handle.is_null() {
-            return false;
+            return GetLastError() == ERROR_ACCESS_DENIED;
         }
         let wait_rc = WaitForSingleObject(handle, 0);
         CloseHandle(handle);
@@ -992,7 +994,7 @@ fn taskkill_text_is_access_denied(text: &str) -> bool {
 
 #[cfg(windows)]
 fn taskkill_pid(pid: u32) -> KillOutcome {
-    let output = std::process::Command::new("taskkill.exe")
+    let output = std::process::Command::new(crate::privilege::system32_exe("taskkill.exe"))
         .args(["/F", "/PID", &pid.to_string(), "/T"])
         .creation_flags(CREATE_NO_WINDOW)
         .output();
@@ -1007,8 +1009,8 @@ fn taskkill_pid(pid: u32) -> KillOutcome {
         Ok(out) => {
             let text = format!(
                 "{}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
+                crate::privilege::decode_schtasks_output(&out.stdout),
+                crate::privilege::decode_schtasks_output(&out.stderr)
             );
             if !is_pid_alive_os(pid) {
                 KillOutcome::NotFound
@@ -1033,18 +1035,14 @@ fn kill_pid_and_wait(pid: u32, timeout_ms: u32) -> KillOutcome {
     unsafe {
         let handle = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid);
         if handle.is_null() {
-            let outcome = kill_outcome_from_open_error(GetLastError());
-            if outcome == KillOutcome::AccessDenied {
-                return taskkill_pid(pid);
-            }
-            return outcome;
+            return kill_outcome_from_open_error(GetLastError());
         }
         let terminated = TerminateProcess(handle, 1);
         if terminated == 0 {
             let err = GetLastError();
             CloseHandle(handle);
             if err == ERROR_ACCESS_DENIED {
-                return taskkill_pid(pid);
+                return KillOutcome::AccessDenied;
             }
             return if is_pid_alive_os(pid) {
                 KillOutcome::TimedOut
@@ -1227,20 +1225,36 @@ impl CoreDriver for TauriCoreDriver {
             }
         };
 
-        let check_output = tauri::async_runtime::block_on(async move {
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<(Option<i32>, Vec<u8>, Vec<u8>), String>>();
+        let child_slot: Arc<Mutex<Option<tauri_plugin_shell::process::CommandChild>>> =
+            Arc::new(Mutex::new(None));
+        let child_slot_task = child_slot.clone();
+        let pid_slot = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let pid_slot_task = pid_slot.clone();
+
+        let runtime_dir_owned = runtime_dir.to_path_buf();
+        tauri::async_runtime::spawn(async move {
             let spawned = sidecar
                 .args([
                     "check", "-c", &config_str, "-D", &runtime_str, "--disable-color",
                 ])
-                .current_dir(runtime_dir)
+                .current_dir(runtime_dir_owned)
                 .env("PATH", &path_env)
                 .spawn();
             let (mut rx, child) = match spawned {
                 Ok(pair) => pair,
-                Err(err) => return Err(err.to_string()),
+                Err(err) => {
+                    let _ = done_tx.send(Err(err.to_string()));
+                    return;
+                }
             };
             // 预检进程同样挂入 Job，父进程被强制结束时不会留下 check 子进程。
-            assign_process_to_lifecycle_job(child.pid());
+            let pid = child.pid();
+            pid_slot_task.store(pid, Ordering::SeqCst);
+            assign_process_to_lifecycle_job(pid);
+            if let Ok(mut slot) = child_slot_task.lock() {
+                *slot = Some(child);
+            }
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
             let mut code = None;
@@ -1256,14 +1270,33 @@ impl CoreDriver for TauriCoreDriver {
                     }
                     CommandEvent::Terminated(payload) => {
                         code = payload.code;
+                        break;
                     }
                     CommandEvent::Error(_) => {}
                     _ => {}
                 }
             }
-            drop(child);
-            Ok((code, stdout, stderr))
+            if let Ok(mut slot) = child_slot_task.lock() {
+                drop(slot.take());
+            }
+            let _ = done_tx.send(Ok((code, stdout, stderr)));
         });
+
+        let check_output = match done_rx.recv_timeout(Duration::from_secs(15)) {
+            Ok(res) => res,
+            Err(_) => {
+                if let Ok(mut slot) = child_slot.lock() {
+                    if let Some(c) = slot.take() {
+                        let _ = c.kill();
+                    }
+                }
+                let pid = pid_slot.load(Ordering::SeqCst);
+                if pid != 0 {
+                    let _ = kill_pid_and_wait(pid, 1500);
+                }
+                Err("配置预检超时 (15s)".to_string())
+            }
+        };
 
         match check_output {
             Ok((code, _, _)) if code == Some(0) => PrecheckOutcome::Passed,
@@ -1375,8 +1408,15 @@ impl CoreDriver for TauriCoreDriver {
 
     fn sync_ui(&self, snapshot: &TraySyncPayload, unexpected_exit: Option<&CoreExitEvent>) {
         let _ = sync_tray_visuals(&self.app, snapshot);
-        if let Some(exit) = unexpected_exit {
-            if self.app.get_webview_window("main").is_some() {
+        if self.app.get_webview_window("main").is_some() {
+            let _ = self.app.emit(
+                "leak-guard-status",
+                serde_json::json!({
+                    "armed": snapshot.leak_guard_armed,
+                    "intercepting": snapshot.leak_guard_armed && !snapshot.connected,
+                }),
+            );
+            if let Some(exit) = unexpected_exit {
                 let _ = self.app.emit("core-exited", exit.reason.clone());
             }
         }
@@ -1400,7 +1440,7 @@ impl CoreDriver for TauriCoreDriver {
         {
             // 开启 TUN 后后台异步刷新系统 Dnscache，清除连网前可能残留的污染 IP（如 127.0.0.1 / 0.0.0.0）
             let _ = std::thread::spawn(|| {
-                let _ = std::process::Command::new("ipconfig.exe")
+                let _ = std::process::Command::new(crate::privilege::system32_exe("ipconfig.exe"))
                     .arg("/flushdns")
                     .creation_flags(CREATE_NO_WINDOW)
                     .output();
@@ -1644,8 +1684,12 @@ impl CoreManager {
         let needs = committed.leak_guard && committed.tun_mode;
         let armed = self.leak_guard_armed();
         if needs {
-            if !armed && driver.arm_leak_guard(&committed.config_json).is_ok() {
-                self.set_leak_guard_armed(true);
+            if driver.arm_leak_guard(&committed.config_json).is_ok() {
+                if !armed {
+                    self.set_leak_guard_armed(true);
+                    let snap = self.get_snapshot();
+                    driver.sync_ui(&snap, None);
+                }
             }
             return;
         }
@@ -1679,6 +1723,7 @@ impl CoreManager {
                     if let Some(committed) = guard.last_committed.as_mut() {
                         committed.leak_guard = true;
                     }
+                    guard.state_epoch += 1;
                 }
             } else {
                 if self.leak_guard_armed() {
@@ -1690,6 +1735,7 @@ impl CoreManager {
                     if let Some(committed) = guard.last_committed.as_mut() {
                         committed.leak_guard = false;
                     }
+                    guard.state_epoch += 1;
                 }
             }
         } else if !enabled {
@@ -1699,55 +1745,68 @@ impl CoreManager {
             }
             if let Ok(mut guard) = self.session.lock() {
                 guard.snapshot.leak_guard = false;
+                guard.state_epoch += 1;
             }
         } else if let Ok(mut guard) = self.session.lock() {
             guard.snapshot.leak_guard = true;
+            guard.state_epoch += 1;
         }
-        let snap = self.get_snapshot();
-        driver.sync_ui(&snap, None);
+        if let Ok(_effect) = self.effect_lock.lock() {
+            let snap = self.get_snapshot();
+            driver.sync_ui(&snap, None);
+        }
         Ok(self.leak_guard_status())
     }
 
-    pub fn release_leak_guard_with_app(
+    pub async fn release_leak_guard_with_app(
         &self,
         app: &AppHandle,
     ) -> Result<(bool, bool), String> {
-        let driver: Arc<dyn CoreDriver> = Arc::new(TauriCoreDriver { app: app.clone() });
-        let status = self.release_leak_guard_now(&driver)?;
-        let _ = app.emit(
-            "leak-guard-status",
-            serde_json::json!({ "armed": status.0, "intercepting": status.1 }),
-        );
-        Ok(status)
+        let _op = self.op_lock.lock().await;
+        let mgr = self.clone();
+        let app_clone = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let driver: Arc<dyn CoreDriver> = Arc::new(TauriCoreDriver { app: app_clone });
+            mgr.release_leak_guard_now(&driver)
+        })
+        .await
+        .map_err(|e| format!("解除断网保护任务异常: {}", e))?
     }
 
-    pub fn set_leak_guard_with_app(
+    pub async fn set_leak_guard_with_app(
         &self,
         app: &AppHandle,
         enabled: bool,
     ) -> Result<(bool, bool), String> {
-        let driver: Arc<dyn CoreDriver> = Arc::new(TauriCoreDriver { app: app.clone() });
-        let status = self.set_leak_guard_enabled(&driver, enabled)?;
-        let _ = app.emit(
-            "leak-guard-status",
-            serde_json::json!({ "armed": status.0, "intercepting": status.1 }),
-        );
-        Ok(status)
+        let _op = self.op_lock.lock().await;
+        let mgr = self.clone();
+        let app_clone = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let driver: Arc<dyn CoreDriver> = Arc::new(TauriCoreDriver { app: app_clone });
+            mgr.set_leak_guard_enabled(&driver, enabled)
+        })
+        .await
+        .map_err(|e| format!("切换断网保护任务异常: {}", e))?
     }
 
     pub fn release_leak_guard_now(
         &self,
         driver: &Arc<dyn CoreDriver>,
     ) -> Result<(bool, bool), String> {
-        if self.is_running() {
+        if self.is_busy() {
             return Err("leak_guard_core_running".to_string());
         }
         if self.leak_guard_armed() {
             driver.disarm_leak_guard()?;
             self.set_leak_guard_armed(false);
         }
-        let snap = self.get_snapshot();
-        driver.sync_ui(&snap, None);
+        if let Ok(mut guard) = self.session.lock() {
+            guard.state_epoch += 1;
+        }
+        if let Ok(_effect) = self.effect_lock.lock() {
+            let snap = self.get_snapshot();
+            driver.sync_ui(&snap, None);
+        }
         Ok(self.leak_guard_status())
     }
 
@@ -1840,10 +1899,11 @@ impl CoreManager {
             if let Some(ref mut committed) = guard.last_committed {
                 if actual_running {
                     committed.sys_proxy = payload.sys_proxy;
-                    committed.tun_mode = payload.tun_mode;
                     committed.routing_mode = payload.routing_mode.clone();
                     committed.active_node = payload.active_node.clone();
                     committed.selected_outbound_tag = payload.selected_outbound_tag.clone();
+                    committed.leak_guard = payload.leak_guard;
+                    committed.exit_lock = payload.exit_lock;
                 }
             }
             guard.state_epoch += 1;
@@ -2099,17 +2159,45 @@ impl CoreManager {
         }
     }
 
-    /// 供 PanicHook 使用：优先终止本实例持有的进程并释放 LayNet 接管的代理
+    /// 供 PanicHook 使用：非阻塞终止本实例持有的进程并释放 LayNet 接管的代理，避免与 panic 线程已有锁死锁
     pub fn panic_cleanup(&self) {
         let _ = release_laynet_system_proxy(DEFAULT_MIXED_PORT);
-        let runtime_dir = self
-            .session
-            .lock()
-            .ok()
-            .and_then(|g| g.runtime_dir.clone());
-        self.stop_owned_processes(StopReason::Shutdown, None);
+        crate::proxy::notify_environment_change_sync();
+        let _ = crate::leak_guard::try_disarm();
+        self.latest_intent_kind.store(INTENT_SHUTDOWN, Ordering::SeqCst);
+        self.intent_seq.fetch_add(1, Ordering::SeqCst);
+
+        let (handles, runtime_dir) = match self.session.try_lock() {
+            Ok(mut guard) => {
+                let mut list: Vec<Box<dyn ManagedProcessHandle>> = Vec::new();
+                if let Some(mut entry) = guard.active.take() {
+                    entry.intentional_stop = Some(StopReason::Shutdown);
+                    if let Some(h) = entry.handle.take() {
+                        list.push(h);
+                    }
+                }
+                if let Some(mut entry) = guard.candidate.take() {
+                    entry.intentional_stop = Some(StopReason::Shutdown);
+                    if let Some(h) = entry.handle.take() {
+                        list.push(h);
+                    }
+                }
+                guard.desired_connected = false;
+                guard.snapshot.connected = false;
+                guard.leak_guard_armed = false;
+                guard.snapshot.leak_guard_armed = false;
+                guard.last_committed = None;
+                guard.state_epoch += 1;
+                (list, guard.runtime_dir.clone())
+            }
+            Err(_) => return,
+        };
+
+        for mut handle in handles {
+            handle.terminate_and_wait(1500);
+        }
         if let Some(dir) = runtime_dir.as_deref() {
-            // 正式构建仍走核实后的系统清理。测试构建里该函数不会枚举或结束进程。
+            clear_managed_record(dir);
             Self::cleanup_verified_orphans(None, Some(dir), &[]);
         }
     }
@@ -2266,10 +2354,27 @@ impl CoreManager {
 
         let cand_path = candidate_config_path(runtime_dir, my_intent);
         if let Err(e) = fs::write(&cand_path, req.config_json.as_bytes()) {
-            return CoreApplyResult::precheck_failed(
-                format!("写入候选配置失败: {}", e),
-                self.is_running(),
-            );
+            let msg = format!("写入候选配置失败: {}", e);
+            if !self.is_running() && self.get_snapshot().connected {
+                let rollback_session = if req.allow_rollback {
+                    self.extract_rollback_session(runtime_dir)
+                } else {
+                    None
+                };
+                return self
+                    .attempt_rollback_or_fail(
+                        runtime_dir,
+                        &driver,
+                        my_intent,
+                        "precheck",
+                        msg,
+                        rollback_session,
+                        &req,
+                        extra_stdio,
+                    )
+                    .await;
+            }
+            return CoreApplyResult::precheck_failed(msg, self.is_running());
         }
 
         // 1. 候选配置独立文件预检：预检期间旧内核、running-config.json、代理、遥测均不受影响
@@ -2284,18 +2389,39 @@ impl CoreManager {
 
         if let Some(aborted) = self.check_aborted(my_intent) {
             let _ = fs::remove_file(&cand_path);
+            self.cleanup_on_cancelled_switch(runtime_dir, &driver, my_intent);
             return aborted;
         }
 
         if let PrecheckOutcome::Failed(reason) = precheck {
             let _ = fs::remove_file(&cand_path);
+            let msg = format!("[预检失败] {}", reason);
             let still_running = self.is_running();
+            if !still_running && self.get_snapshot().connected {
+                let rollback_session = if req.allow_rollback {
+                    self.extract_rollback_session(runtime_dir)
+                } else {
+                    None
+                };
+                return self
+                    .attempt_rollback_or_fail(
+                        runtime_dir,
+                        &driver,
+                        my_intent,
+                        "precheck",
+                        msg,
+                        rollback_session,
+                        &req,
+                        extra_stdio,
+                    )
+                    .await;
+            }
             if req.allow_rollback && still_running {
                 return CoreApplyResult {
                     status: "rolled_back".to_string(),
                     config_path: Some(running_config_path(runtime_dir).to_string_lossy().to_string()),
                     failure_stage: Some("precheck".to_string()),
-                    error: Some(format!("[预检失败] {}", reason)),
+                    error: Some(msg),
                     rollback_error: None,
                     running_after: true,
                 };
@@ -2304,7 +2430,7 @@ impl CoreManager {
                 status: "failed".to_string(),
                 config_path: None,
                 failure_stage: Some("precheck".to_string()),
-                error: Some(format!("[预检失败] {}", reason)),
+                error: Some(msg),
                 rollback_error: None,
                 running_after: still_running,
             };
@@ -2317,6 +2443,25 @@ impl CoreManager {
                 req.selected_outbound_tag.as_deref(),
             ) {
                 let _ = fs::remove_file(&cand_path);
+                if !self.is_running() && self.get_snapshot().connected {
+                    let rollback_session = if req.allow_rollback {
+                        self.extract_rollback_session(runtime_dir)
+                    } else {
+                        None
+                    };
+                    return self
+                        .attempt_rollback_or_fail(
+                            runtime_dir,
+                            &driver,
+                            my_intent,
+                            "exit_lock",
+                            error,
+                            rollback_session,
+                            &req,
+                            extra_stdio,
+                        )
+                        .await;
+                }
                 return CoreApplyResult {
                     status: "failed".to_string(),
                     config_path: None,
@@ -2332,6 +2477,25 @@ impl CoreManager {
         if req.leak_guard && req.tun_mode {
             if let Err(error) = driver.arm_leak_guard(&req.config_json) {
                 let _ = fs::remove_file(&cand_path);
+                if !self.is_running() && self.get_snapshot().connected {
+                    let rollback_session = if req.allow_rollback {
+                        self.extract_rollback_session(runtime_dir)
+                    } else {
+                        None
+                    };
+                    return self
+                        .attempt_rollback_or_fail(
+                            runtime_dir,
+                            &driver,
+                            my_intent,
+                            "leak_guard",
+                            error,
+                            rollback_session,
+                            &req,
+                            extra_stdio,
+                        )
+                        .await;
+                }
                 return CoreApplyResult {
                     status: "failed".to_string(),
                     config_path: None,
@@ -4560,5 +4724,23 @@ mod tests {
             "FakeDriver flow invoked the real orphan cleanup"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn elevated_orphan_without_command_line_is_verified_by_exact_exe_path() {
+        let expected_exes = vec![PathBuf::from(r"C:\Program Files\LayNet\laynet-core.exe")];
+        let elevated_orphan = ProcessInfo {
+            pid: 5555,
+            name: "laynet-core.exe".to_string(),
+            exe_path: Some(r"C:\Program Files\LayNet\laynet-core.exe".to_string()),
+            command_line: None,
+        };
+        assert!(is_verified_laynet_orphan(
+            &elevated_orphan,
+            &expected_exes,
+            None,
+            None,
+            &[],
+        ));
     }
 }

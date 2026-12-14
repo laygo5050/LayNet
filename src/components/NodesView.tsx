@@ -124,6 +124,7 @@ export function NodesView() {
   const [manualText, setManualText] = useState("");
   const [searchQuery, setSearchQuery] = useState("");
   const [confirmClear, setConfirmClear] = useState(false);
+  const [manualImporting, setManualImporting] = useState(false);
 
   useEffect(() => {
     if (!confirmClear) return;
@@ -177,9 +178,11 @@ export function NodesView() {
     if (!subUrl.trim() || subLoading) return;
     setSubLoading(true);
     try {
-      await addSubscription(subName, subUrl);
-      setSubName("");
-      setSubUrl("");
+      const ok = await addSubscription(subName, subUrl);
+      if (ok) {
+        setSubName("");
+        setSubUrl("");
+      }
     } finally {
       setSubLoading(false);
     }
@@ -204,15 +207,21 @@ export function NodesView() {
   }, [nodes, searchQuery, displayMap]);
 
   const handleManualImport = async () => {
-    const count = await importRawLinks(manualText);
-    if (count > 0) {
-      pushToast("success", `成功导入 ${count} 个节点`);
-      setManualText("");
-      setShowManualModal(false);
-    } else if (count === 0) {
-      pushToast("error", "未识别到有效节点（支持分享链接、Base64 和 Clash YAML）");
-    } else if (count === -1) {
-      setShowManualModal(false);
+    if (manualImporting) return;
+    setManualImporting(true);
+    try {
+      const count = await importRawLinks(manualText);
+      if (count > 0) {
+        pushToast("success", `成功导入 ${count} 个节点`);
+        setManualText("");
+        setShowManualModal(false);
+      } else if (count === 0) {
+        pushToast("error", "未识别到有效节点（支持分享链接、Base64 和 Clash YAML）");
+      } else if (count === -1) {
+        setShowManualModal(false);
+      }
+    } finally {
+      setManualImporting(false);
     }
   };
 
@@ -716,10 +725,11 @@ export function NodesView() {
               </button>
               <button
                 type="button"
+                disabled={manualImporting}
                 onClick={() => void handleManualImport()}
-                className="rounded-full bg-blue-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-blue-500 active:scale-95 cursor-pointer"
+                className="rounded-full bg-blue-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-blue-500 active:scale-95 disabled:opacity-50 cursor-pointer"
               >
-                导入
+                {manualImporting ? "导入中..." : "导入"}
               </button>
             </div>
           </div>

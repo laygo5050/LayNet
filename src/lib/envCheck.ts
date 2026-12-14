@@ -122,7 +122,7 @@ export interface CountryEnvProfile {
   primary: string;
   label: string;
   accepted: string[];
-  geoId: number;
+  geoId: number | null;
   locale: string;
 }
 
@@ -175,7 +175,7 @@ const DEFAULT_COUNTRY_ENV_PROFILE: CountryEnvProfile = {
   primary: "en-US",
   label: "英语 (美国)",
   accepted: ["en-US", "en"],
-  geoId: 244,
+  geoId: null,
   locale: "en-US",
 };
 
@@ -572,11 +572,12 @@ export function evaluateEnvConsistency(
     "缺少或无法解析服务端 HTTP Date 响应头，未校验时钟偏差";
 
   if (
+    sampledAt !== null &&
     typeof proxyGeo.serverUtcMs === "number" &&
     Number.isFinite(proxyGeo.serverUtcMs) &&
     proxyGeo.serverUtcMs > 0
   ) {
-    const compareNowMs = sampledAt ?? Date.now();
+    const compareNowMs = sampledAt;
     clockSampledAt = compareNowMs;
     clockOffsetSec = Math.round((compareNowMs - proxyGeo.serverUtcMs) / 1000);
     if (Math.abs(clockOffsetSec) <= 30) {
@@ -758,7 +759,7 @@ export function parseCloudflareTraceCountry(body: string): string | null {
     if (splitAt <= 0) continue;
     const key = line.slice(0, splitAt).trim();
     const value = line.slice(splitAt + 1).trim().toUpperCase();
-    if (key === "loc" && /^[A-Z]{2}$/.test(value)) return value;
+    if (key === "loc" && /^[A-Z]{2}$/.test(value) && value !== "XX") return value;
   }
   return null;
 }

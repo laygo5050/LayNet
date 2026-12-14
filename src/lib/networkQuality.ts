@@ -102,8 +102,12 @@ export function computeQualitySummary(
     statusLabel = cancelled ? "已取消（数据不足）" : "数据不足";
   } else if (successCount === 0) {
     statusLabel = "全部探测失败（不显示 0 ms）";
-  } else if (insufficientData || jitterMeanAbsDiffMs === null) {
+  } else if (insufficientData) {
     statusLabel = cancelled ? "已取消（部分数据不足）" : "数据不足";
+  } else if (jitterMeanAbsDiffMs === null) {
+    statusLabel = cancelled
+      ? "已取消（抖动样本不足）"
+      : "已完成（抖动样本不足）";
   } else if (cancelled) {
     statusLabel = "已取消（已汇总有效样本）";
   } else {

@@ -27,6 +27,7 @@ function Get-TraceSample {
         elseif ($line -like "loc=*") { $loc = $line.Substring(4).Trim().ToUpperInvariant() }
     }
     if ([string]::IsNullOrWhiteSpace($loc)) { return $null }
+    if (-not $CountryOnly -and [string]::IsNullOrWhiteSpace($ip)) { return $null }
     [pscustomobject]@{ Ip = $ip; Country = $loc }
 }
 
@@ -49,7 +50,11 @@ if ($null -eq $baseline) {
 }
 $baselineCountry = if ($BaselineCountry) { $BaselineCountry.ToUpperInvariant() } else { $baseline.Country }
 $baselinePrefix = Get-IpPrefix -Ip $baseline.Ip
-Write-Output ("baseline={0} country={1}" -f $baselinePrefix, $baselineCountry)
+Write-Output ("baseline={0} country={1} expected={2}" -f $baselinePrefix, $baseline.Country, $baselineCountry)
+if ($BaselineCountry -and $baseline.Country -ne $baselineCountry) {
+    Write-Output ("baseline_mismatch actual={0} expected={1}" -f $baseline.Country, $baselineCountry)
+    exit 1
+}
 
 $leaked = $false
 for ($i = 1; $i -le $Samples; $i++) {
@@ -63,7 +68,7 @@ for ($i = 1; $i -le $Samples; $i++) {
     $same = if ($CountryOnly) {
         $sample.Country -eq $baselineCountry
     } else {
-        $prefix -eq $baselinePrefix
+        ($prefix -eq $baselinePrefix) -and ($sample.Country -eq $baselineCountry)
     }
     if ($same) {
         Write-Output ("#{0} 与基线相同 {1} {2}" -f $i, $prefix, $sample.Country)

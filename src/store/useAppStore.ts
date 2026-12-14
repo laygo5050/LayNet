@@ -31,6 +31,7 @@ import {
 } from "../lib/egressGuard";
 import {
   buildSingBoxConfig,
+  hasValidProtocolConfig,
   resolveSelectedOutboundTag,
 } from "../lib/configBuilder";
 import { extractEffectivePolicySummary } from "../lib/dnsDiagnostics";
@@ -396,7 +397,7 @@ export type RequestOutboundSwitchOutcome =
   | "locked";
 
 export interface PendingProtection {
-  kind: "disconnect" | "disable-tun" | "direct";
+  kind: "disconnect" | "disable-tun" | "direct" | "switch-to-sysproxy";
   armed: boolean;
   aiHits: number;
   key: string;
@@ -419,7 +420,9 @@ export interface AppState extends PersistedAppState {
   autoWinnerNode: string | null;
   isAdmin: boolean;
   autostartEnabled: boolean;
+  autostartBusy: boolean;
   showTunPrivilegeModal: boolean;
+  elevationModalMode: "tun" | "admin-only";
   /** 已核实的管理员权限残留内核无法结束，界面提供提权重启。 */
   elevatedOrphanBlocked: boolean;
   proxyHijackedBy: string | null;
@@ -456,6 +459,7 @@ export interface AppState extends PersistedAppState {
   pushToast: (type: ToastItem["type"], message: string) => void;
   dismissToast: (id: string) => void;
   setShowTunPrivilegeModal: (show: boolean) => void;
+  openElevationModal: (mode?: "tun" | "admin-only") => void;
 
   initializeApp: () => Promise<void>;
   connectCore: () => Promise<void>;
@@ -466,7 +470,7 @@ export interface AppState extends PersistedAppState {
     allowRollback?: boolean,
   ) => Promise<ReloadOutcomeStatus>;
 
-  toggleSysProxy: () => Promise<void>;
+  toggleSysProxy: (source?: "window" | "tray" | "internal") => Promise<void>;
   reclaimSystemProxy: () => Promise<void>;
   toggleTunMode: (source?: "window" | "tray" | "internal") => Promise<void>;
   confirmElevateForTun: () => Promise<void>;
@@ -505,7 +509,7 @@ export interface AppState extends PersistedAppState {
   removeNode: (id: string) => Promise<void>;
   clearAllNodes: (keepSubscriptions?: boolean) => Promise<void>;
 
-  addSubscription: (name: string, url: string) => Promise<void>;
+  addSubscription: (name: string, url: string) => Promise<boolean>;
   refreshSubscription: (id: string, silent?: boolean) => Promise<void>;
   refreshAllSubscriptions: (silent?: boolean) => Promise<void>;
   removeSubscription: (id: string) => Promise<void>;
@@ -962,9 +966,13 @@ function createSelectivePersist(
     let lastPersisted: PersistedAppState | null = null;
     let hydrated = false;
 
-    const writeIfPersistedChanged = (force = false) => {
+    const writeIfPersistedChanged = (
+      force = false,
+      stateOverride?: AppState,
+    ) => {
       if (!options.storage) return;
-      const current = get();
+      const current = stateOverride ?? get();
+      if (!current) return;
       if (!force && !hasPersistedChanges(lastPersisted, current)) {
         return;
       }
@@ -1035,12 +1043,15 @@ function createSelectivePersist(
           rawInner && typeof rawInner === "object"
             ? (rawInner as Record<string, unknown>)
             : {};
+        const rawSecret =
+          typeof rawObj.clashApiSecret === "string" ? rawObj.clashApiSecret : "";
         if (
           rawVersion !== options.version ||
           rawObj.selectionMigrated !== true ||
-          migrated.certPinPurged
+          migrated.certPinPurged ||
+          !isValidClashApiSecret(rawSecret)
         ) {
-          writeIfPersistedChanged(true);
+          writeIfPersistedChanged(true, merged);
         }
       } catch {
         lastPersisted = capturePersistedRefs(get() ?? initialState);
@@ -1197,6 +1208,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
   let autoWinnerTimer: ReturnType<typeof setInterval> | null = null;
   let staleTimer: ReturnType<typeof setInterval> | null = null;
   let initializedOnce = false;
+  let initCompleted = false;
   let lifecycleEpoch = 0;
   let geoCrossCheckEpoch = 0;
   let switchCheckSeq = 0;
@@ -1205,6 +1217,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
   let activeOutboundWrite: number | null = null;
   let elevatedOrphanFromConnectAttempt = false;
   let selectorSession = new AbortController();
+  let batchTestController: AbortController | null = null;
   let selectorReadSeq = 0;
   let watchSelector = false;
   let reconcilePending = false;
@@ -1214,6 +1227,10 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
   const unlistenFns: (() => void)[] = [];
 
   function stopTelemetryAndTimers() {
+    if (batchTestController) {
+      batchTestController.abort();
+      batchTestController = null;
+    }
     if (telemetrySession) {
       telemetrySession.stop();
       telemetrySession = null;
@@ -1293,8 +1310,8 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
 
       void resolveDeps.syncTrayState({
         connected: s.connected,
-        sysProxy: s.connected && s.sysProxy,
-        tunMode: s.connected && s.tunMode,
+        sysProxy: s.sysProxy,
+        tunMode: s.tunMode,
         routingMode: s.routingMode,
         activeNode: s.outboundUnconfirmed ? "出站待确认" : displayNode,
         selectedOutboundTag,
@@ -1302,6 +1319,18 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
         leakGuard: s.leakGuard,
         exitLock: s.exitLock,
       });
+    };
+
+    const refreshLeakGuardStatus = async () => {
+      try {
+        const status = await resolveDeps.getLeakGuardStatus();
+        set({
+          leakGuardArmed: status.armed,
+          leakGuardIntercepting: status.intercepting,
+        });
+      } catch {
+        // 测试或非 Tauri 环境下忽略读取异常
+      }
     };
 
     const currentProtectionKey = () =>
@@ -1335,12 +1364,19 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
     const promptBeforeLowering = async (
       kind: PendingProtection["kind"],
     ): Promise<boolean> => {
+      const initial = get();
+      if (!initial.connected && !(kind === "disconnect" && initial.leakGuardArmed)) {
+        return false;
+      }
+      const hits = await readAiHits();
       const state = get();
       const armed = state.leakGuardArmed;
-      const hits = await readAiHits();
+      if (!state.connected && !(kind === "disconnect" && armed)) {
+        return false;
+      }
       const mustAsk =
         (kind === "disconnect" && armed) ||
-        (kind === "disable-tun" && armed) ||
+        ((kind === "disable-tun" || kind === "switch-to-sysproxy") && armed) ||
         (kind === "direct" && armed) ||
         (!armed && hits > 0);
       if (!mustAsk) return false;
@@ -1405,59 +1441,66 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
           );
       });
 
+      let winnerGuardInFlight = false;
       const refreshWinnerAndGuard = async (periodicTick = false) => {
-        const st = get();
-        if (!st.connected) return;
-        if (watchSelector && !st.connecting) void reconcileSelector();
-        if (!st.windowVisible) return;
+        if (winnerGuardInFlight) return;
+        winnerGuardInFlight = true;
+        try {
+          const st = get();
+          if (!st.connected) return;
+          if (watchSelector && !st.connecting) void reconcileSelector();
+          if (!st.windowVisible) return;
 
-        const winner = await resolveDeps.queryAutoWinnerNode();
-        if (winner && winner !== get().autoWinnerNode) {
-          const prevWinner = get().autoWinnerNode;
-          set({ autoWinnerNode: winner });
-          if (prevWinner !== null) {
-            telemetryStore.getState().appendNetworkEvent({
-              type: "auto_winner_changed",
-              reasonCode: "auto_winner_updated",
-              summary: "自动优选节点发生变化",
-            });
+          const winner = await resolveDeps.queryAutoWinnerNode();
+          if (winner && winner !== get().autoWinnerNode) {
+            const prevWinner = get().autoWinnerNode;
+            set({ autoWinnerNode: winner });
+            if (prevWinner !== null) {
+              telemetryStore.getState().appendNetworkEvent({
+                type: "auto_winner_changed",
+                reasonCode: "auto_winner_updated",
+                summary: "自动优选节点发生变化",
+              });
+            }
+            syncTray();
           }
-          syncTray();
-        }
 
-        // 在控制台可见且未常开 /connections WS 时，按 4s 节拍同步一次活跃连接快照，避免控制台连接数冻结为 0
-        if (periodicTick) {
-          const cur = get();
-          const liveConnWs =
-            cur.activeTab === "settings" && cur.settingsSubTab === "connections";
-          if (cur.connected && cur.windowVisible && !liveConnWs && cur.activeTab === "dashboard") {
-            const snap = await resolveDeps.fetchConnectionsSnapshot();
-            if (snap && get().connected) {
-              telemetryStore
-                .getState()
-                .applyConnectionsSnapshot(
-                  snap.connections,
-                  snap.uploadTotal,
-                  snap.downloadTotal,
-                );
+          // 在控制台可见且未常开 /connections WS 时，按 4s 节拍同步一次活跃连接快照，避免控制台连接数冻结为 0
+          if (periodicTick) {
+            const cur = get();
+            const liveConnWs =
+              cur.activeTab === "settings" && cur.settingsSubTab === "connections";
+            if (cur.connected && cur.windowVisible && !liveConnWs && cur.activeTab === "dashboard") {
+              const snap = await resolveDeps.fetchConnectionsSnapshot();
+              if (snap && get().connected) {
+                telemetryStore
+                  .getState()
+                  .applyConnectionsSnapshot(
+                    snap.connections,
+                    snap.uploadTotal,
+                    snap.downloadTotal,
+                  );
+              }
             }
           }
-        }
 
-        const latest = get();
-        if (latest.sysProxy && !latest.tunMode) {
-          const reg = await resolveDeps.getSysProxyState();
-          let hijacked: string | null = null;
-          if (!reg.enabled) {
-            hijacked = "已关闭";
-          } else if (reg.server.trim().toLowerCase() !== "127.0.0.1:7890") {
-            hijacked = reg.server.trim() || "未知端口";
+          const latest = get();
+          if (latest.sysProxy && !latest.tunMode) {
+            const reg = await resolveDeps.getSysProxyState();
+            let hijacked: string | null = null;
+            if (!reg.enabled) {
+              hijacked = "已关闭";
+            } else if (reg.server.trim().toLowerCase() !== "127.0.0.1:7890") {
+              hijacked = reg.server.trim() || "未知端口";
+            }
+            if (hijacked !== get().proxyHijackedBy) {
+              set({ proxyHijackedBy: hijacked });
+            }
+          } else if (get().proxyHijackedBy !== null) {
+            set({ proxyHijackedBy: null });
           }
-          if (hijacked !== get().proxyHijackedBy) {
-            set({ proxyHijackedBy: hijacked });
-          }
-        } else if (get().proxyHijackedBy !== null) {
-          set({ proxyHijackedBy: null });
+        } finally {
+          winnerGuardInFlight = false;
         }
       };
 
@@ -1503,6 +1546,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
         hy2BbrProfile,
         clashApiSecret,
         clashApiAllowedOrigins: clashApiAllowedOrigins(),
+        exitLock: state.exitLock,
       });
       const displayMap = getNodeDisplayMap(normalizedNodes);
       const activeNodeDisplay =
@@ -1606,6 +1650,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
         });
       }
       syncTray();
+      void refreshLeakGuardStatus();
     };
 
     const dropUnsupportedCertPinNodes = (announce: boolean): boolean => {
@@ -1887,6 +1932,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
         });
       }
       syncTray();
+      void refreshLeakGuardStatus();
     };
 
     const readSelector = () =>
@@ -1918,8 +1964,15 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
         }
         return;
       }
-      if (selection === current.selectedOutbound && !current.outboundUnconfirmed) return;
-      if (current.exitLock && selection !== current.selectedOutbound) return;
+      if (selection === current.selectedOutbound && !current.outboundUnconfirmed) {
+        watchSelector = false;
+        return;
+      }
+      if (current.exitLock && selection !== current.selectedOutbound) {
+        watchSelector = false;
+        return;
+      }
+      watchSelector = false;
       commitOutboundSelection(selection, false);
       if (selection !== current.selectedOutbound) {
         get().pushToast("info", "已按内核实际出站更新当前节点");
@@ -1937,6 +1990,11 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
       const cur = get();
       if (input.sessionEpoch !== lifecycleEpoch || !cur.connected) {
         return "cancelled";
+      }
+      const lockRefusal = exitLockSwitchRefusal(cur, input.selection);
+      if (lockRefusal) {
+        get().pushToast("error", lockRefusal);
+        return "locked";
       }
       const exists =
         input.selection === "auto" ||
@@ -2049,7 +2107,9 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
       autoWinnerNode: null,
       isAdmin: false,
       autostartEnabled: false,
+      autostartBusy: false,
       showTunPrivilegeModal: false,
+      elevationModalMode: "tun",
       elevatedOrphanBlocked: false,
       proxyHijackedBy: null,
       batchTesting: false,
@@ -2079,7 +2139,9 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
       setWindowVisible: (visible) => {
         set({ windowVisible: visible });
         syncTelemetryStreams();
-        if (visible) void get().refreshStaleSubscriptions();
+        if (visible && initCompleted && !get().connecting) {
+          void get().refreshStaleSubscriptions();
+        }
       },
       setTheme: (theme) => set({ theme }),
       setTerminalShell: (terminalShell) => {
@@ -2100,11 +2162,15 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
       dismissToast: (id) =>
         set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
 
-      setShowTunPrivilegeModal: (show) => set({ showTunPrivilegeModal: show }),
+      setShowTunPrivilegeModal: (show) =>
+        set(show ? { showTunPrivilegeModal: true } : { showTunPrivilegeModal: false, elevationModalMode: "tun" }),
+      openElevationModal: (mode = "tun") =>
+        set({ showTunPrivilegeModal: true, elevationModalMode: mode }),
 
       initializeApp: async () => {
         if (initializedOnce) return;
         initializedOnce = true;
+        try {
 
         const curState = get();
         if (
@@ -2214,7 +2280,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
           (action) => {
             const st = get();
             if (action === "toggle-connect") void st.toggleConnection("tray");
-            else if (action === "toggle-sysproxy") void st.toggleSysProxy();
+            else if (action === "toggle-sysproxy") void st.toggleSysProxy("tray");
             else if (action === "toggle-tun") void st.toggleTunMode("tray");
             else if (action === "mode-rule") void st.setRoutingMode("rule", "tray");
             else if (action === "mode-global") void st.setRoutingMode("global", "tray");
@@ -2231,7 +2297,8 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
         const unlistenExited = await resolveDeps.subscribeTauriEvent<string>(
           "core-exited",
           (reason) => {
-            if (!attachingToCore && !get().connected && !get().connecting) return;
+            if (get().connecting) return;
+            if (!attachingToCore && !get().connected) return;
             attachingToCore = false;
             lifecycleEpoch++;
             stopTelemetryAndTimers();
@@ -2252,6 +2319,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
               proxyHijackedBy: null,
               leakGuardIntercepting: intercepting,
             });
+            void refreshLeakGuardStatus();
             syncTray();
             get().pushToast(
               "error",
@@ -2262,6 +2330,18 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
           },
         );
         unlistenFns.push(unlistenExited);
+
+        const unlistenLeakGuard = await resolveDeps.subscribeTauriEvent<{
+          armed?: boolean;
+          intercepting?: boolean;
+        }>("leak-guard-status", (status) => {
+          if (!status || typeof status !== "object") return;
+          set({
+            leakGuardArmed: Boolean(status.armed),
+            leakGuardIntercepting: Boolean(status.intercepting),
+          });
+        });
+        unlistenFns.push(unlistenLeakGuard);
 
         const unlistenStdio = await resolveDeps.subscribeTauriEvent<string>(
           "core-stdio",
@@ -2399,7 +2479,9 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
           if (get().nodes.length > 0) {
             await get().connectCore();
             if (deferSubRefresh && get().connected) {
-              await get().refreshAllSubscriptions(true);
+              await (get().autoRefreshSubs
+                ? get().refreshAllSubscriptions(true)
+                : get().refreshStaleSubscriptions());
             }
           } else {
             get().pushToast(
@@ -2436,7 +2518,9 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
           } else {
             await get().connectCore();
             if (deferSubRefresh && get().connected) {
-              await get().refreshAllSubscriptions(true);
+              await (get().autoRefreshSubs
+                ? get().refreshAllSubscriptions(true)
+                : get().refreshStaleSubscriptions());
             }
           }
         }
@@ -2451,6 +2535,9 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
           if (holdForAdmin) await resolveDeps.showMainWindow();
           else await resolveDeps.releaseWindowToTray();
         }
+        } finally {
+          initCompleted = true;
+        }
       },
 
       connectCore: async () => {
@@ -2458,7 +2545,9 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
         if (state.connected || state.connecting) return;
         const locked = exitLockApplyRefusal(
           state,
-          (node) => shareUriRequiresUnsupportedCertPin(node.rawUri),
+          (node) =>
+            !hasValidProtocolConfig(node) ||
+            shareUriRequiresUnsupportedCertPin(node.rawUri),
         );
         if (locked) {
           state.pushToast("error", locked);
@@ -2521,7 +2610,9 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
             const latestPayload = buildConfigPayload(latest);
             if (
               latestPayload.configJson !== payload.configJson ||
-              latest.sysProxy !== current.sysProxy
+              latest.sysProxy !== current.sysProxy ||
+              latest.leakGuard !== current.leakGuard ||
+              latest.exitLock !== current.exitLock
             ) {
               continue;
             }
@@ -2545,6 +2636,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
               summary: "代理核心已连接",
             });
             startTelemetry();
+            await refreshLeakGuardStatus();
             syncTray();
             latest.pushToast(
               "success",
@@ -2572,6 +2664,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
             lastConnected: false,
             elevatedOrphanBlocked: described.offerElevate,
           });
+          await refreshLeakGuardStatus();
           syncTray();
           get().pushToast("error", described.message);
         } catch (err) {
@@ -2590,6 +2683,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
             lastConnected: false,
             elevatedOrphanBlocked: described.offerElevate,
           });
+          await refreshLeakGuardStatus();
           syncTray();
           get().pushToast("error", described.message);
         }
@@ -2653,8 +2747,11 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
         const rulesOverride = reloadRulesOverride;
         reloadRulesOverride = undefined;
         if (!get().connected) return "failed";
-        const locked = exitLockApplyRefusal(get(), (node) =>
-          shareUriRequiresUnsupportedCertPin(node.rawUri),
+        const locked = exitLockApplyRefusal(
+          get(),
+          (node) =>
+            !hasValidProtocolConfig(node) ||
+            shareUriRequiresUnsupportedCertPin(node.rawUri),
         );
         if (locked) {
           get().pushToast("error", locked);
@@ -2722,6 +2819,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
             });
             commitEffectiveSnapshot(sent);
             startTelemetry();
+            await refreshLeakGuardStatus();
             syncTray();
             if (!silentToast) {
               get().pushToast("success", "运行配置已热重载生效");
@@ -2743,6 +2841,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
             if (res.failureStage !== "precheck" || !telemetrySession) {
               startTelemetry();
             }
+            await refreshLeakGuardStatus();
             syncTray();
             const detail = res.error || "未知错误";
             telemetryStore.getState().appendNetworkEvent({
@@ -2780,10 +2879,18 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
         }
       },
 
-      toggleSysProxy: async () => {
+      toggleSysProxy: async (source = "internal") => {
+        if (get().connecting) {
+          get().pushToast("info", "正在应用配置，请稍后再试");
+          return;
+        }
         const cur = get();
         // TUN 模式激活时开启系统代理：自动关闭 TUN 并切回系统代理模式，杜绝双栈套娃与托盘状态冲突
         if (cur.tunMode) {
+          if (cur.connected && source === "window") {
+            const prompted = await promptBeforeLowering("switch-to-sysproxy");
+            if (prompted) return;
+          }
           set({
             tunMode: false,
             sysProxy: true,
@@ -2895,7 +3002,17 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
       },
 
       confirmElevateForTun: async () => {
-        set({ showTunPrivilegeModal: false });
+        const modalMode = get().elevationModalMode;
+        set({ showTunPrivilegeModal: false, elevationModalMode: "tun" });
+        if (modalMode === "admin-only") {
+          try {
+            await resolveDeps.elevateForTun({ enableTun: false });
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            get().pushToast("error", msg);
+          }
+          return;
+        }
         const prev = {
           sysProxyBeforeTun: get().sysProxyBeforeTun,
           tunMode: get().tunMode,
@@ -2948,6 +3065,10 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
       },
 
       setRoutingMode: async (mode, source = "internal") => {
+        if (get().connecting) {
+          get().pushToast("info", "正在应用配置，请稍后再试");
+          return;
+        }
         const prev = get().routingMode;
         const connected = get().connected;
         if (mode === "direct") {
@@ -3042,7 +3163,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
           return "noop";
         }
 
-        if (activeOutboundWrite !== null || state.switchingOutbound) {
+        if (activeOutboundWrite !== null || state.switchingOutbound || state.connecting) {
           return "busy";
         }
 
@@ -3110,7 +3231,15 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
           return "cancelled";
         }
 
-        const currentNodes = get().nodes;
+        const currentState = get();
+        const postRefusal = exitLockSwitchRefusal(currentState, resolvedSelection);
+        if (postRefusal) {
+          activeSwitchCheckTarget = null;
+          set({ checkingOutboundSwitch: false });
+          currentState.pushToast("error", postRefusal);
+          return "locked";
+        }
+        const currentNodes = currentState.nodes;
         const stillExists =
           resolvedSelection === "auto" ||
           resolvedSelection === "direct" ||
@@ -3157,12 +3286,18 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
       },
 
       confirmPendingOutboundSwitch: async () => {
-        if (activeOutboundWrite !== null || get().switchingOutbound) {
+        if (activeOutboundWrite !== null || get().switchingOutbound || get().connecting) {
           return "busy";
         }
         const pending = get().pendingOutboundSwitch;
         if (!pending) {
           return "cancelled";
+        }
+        const refusal = exitLockSwitchRefusal(get(), pending.targetSelection);
+        if (refusal) {
+          clearPendingOutboundSwitch();
+          get().pushToast("error", refusal);
+          return "locked";
         }
         if (!get().connected || pending.sessionEpoch !== lifecycleEpoch) {
           clearPendingOutboundSwitch();
@@ -3398,7 +3533,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
           return rank(a.latency) - rank(b.latency);
         });
         set({ nodes: sorted });
-        if (lastEffectiveSnapshot) {
+        if (lastEffectiveSnapshot && !get().connecting) {
           lastEffectiveSnapshot.nodes = sorted;
         }
         get().pushToast("success", "已按延迟由低到高排序");
@@ -3475,7 +3610,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
         const cleanUrl = url.trim();
         if (!/^https?:\/\//i.test(cleanUrl)) {
           get().pushToast("error", "请输入合法的 http:// 或 https:// 订阅地址");
-          return;
+          return false;
         }
         const subId = `sub-${makeNodeId()}`;
         const label =
@@ -3501,7 +3636,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
                 ? formatSkipSummary(batch.skipped)
                 : "订阅拉取成功，但未解析出任何受支持的节点",
             );
-            return;
+            return false;
           }
           const merged = ensureUniqueTags([...get().nodes, ...batch.nodes]);
           const newSub: SubscriptionItem = {
@@ -3522,7 +3657,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
           if (get().connected) {
             const status = await get().reloadCoreConfig(true);
             if (status !== "applied") {
-              return;
+              return false;
             }
           }
           const skipNote =
@@ -3533,9 +3668,11 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
             "success",
             `订阅「${label}」拉取成功，共 ${batch.nodes.length} 个节点${skipNote}`,
           );
+          return true;
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           get().pushToast("error", `拉取订阅失败: ${msg}`);
+          return false;
         }
       },
 
@@ -3615,7 +3752,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
             n.id === target.id ? { ...n, latency: delay, testing: false } : n,
           ),
         }));
-        if (lastEffectiveSnapshot) {
+        if (lastEffectiveSnapshot && !get().connecting) {
           lastEffectiveSnapshot.nodes = get().nodes;
         }
       },
@@ -3631,6 +3768,11 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
           if (!get().connected) return;
         }
 
+        batchTestController?.abort();
+        const ctrl = new AbortController();
+        batchTestController = ctrl;
+        const myEpoch = lifecycleEpoch;
+
         set((s) => ({
           batchTesting: true,
           nodes: s.nodes.map((n) => ({ ...n, testing: true })),
@@ -3642,14 +3784,24 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
 
         const worker = async () => {
           while (cursor < targets.length) {
+            if (ctrl.signal.aborted || !get().connected || myEpoch !== lifecycleEpoch) {
+              break;
+            }
             const idx = cursor++;
             const item = targets[idx];
             if (!item) continue;
             let delay = -1;
             try {
-              delay = await resolveDeps.measureNodeHttp204Delay(item.tag, 5000);
+              delay = await resolveDeps.measureNodeHttp204Delay(
+                item.tag,
+                5000,
+                ctrl.signal,
+              );
             } catch {
               delay = -1;
+            }
+            if (ctrl.signal.aborted || !get().connected || myEpoch !== lifecycleEpoch) {
+              break;
             }
             set((s) => ({
               nodes: s.nodes.map((n) =>
@@ -3659,30 +3811,46 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
           }
         };
 
-        await Promise.all(
-          Array.from({ length: Math.min(concurrency, targets.length) }, () =>
-            worker(),
-          ),
-        );
+        try {
+          await Promise.all(
+            Array.from({ length: Math.min(concurrency, targets.length) }, () =>
+              worker(),
+            ),
+          );
 
-        const winner = await resolveDeps.queryAutoWinnerNode();
-        set({
-          batchTesting: false,
-          autoWinnerNode: winner ?? get().autoWinnerNode,
-        });
-        if (lastEffectiveSnapshot) {
-          lastEffectiveSnapshot.nodes = get().nodes;
+          if (ctrl.signal.aborted || !get().connected || myEpoch !== lifecycleEpoch) {
+            set((s) => ({
+              batchTesting: false,
+              nodes: s.nodes.map((n) => (n.testing ? { ...n, testing: false } : n)),
+            }));
+            return;
+          }
+
+          const winner = await resolveDeps.queryAutoWinnerNode();
+          set({
+            batchTesting: false,
+            autoWinnerNode: winner ?? get().autoWinnerNode,
+          });
+          if (lastEffectiveSnapshot && !get().connecting) {
+            lastEffectiveSnapshot.nodes = get().nodes;
+          }
+          syncTray();
+          get().pushToast("success", "HTTP 204 真连接延迟测速完成");
+        } finally {
+          if (batchTestController === ctrl) {
+            batchTestController = null;
+          }
         }
-        syncTray();
-        get().pushToast("success", "HTTP 204 真连接延迟测速完成");
       },
 
       toggleAutostart: async () => {
+        if (get().autostartBusy) return;
         const previous = {
           enabled: get().autostartEnabled,
           scheduledTask: get().autostartScheduledTask,
         };
         const nextEnabled = !previous.enabled;
+        set({ autostartBusy: true });
         try {
           const state = await resolveDeps.setAutostartEnabled(
             nextEnabled,
@@ -3706,6 +3874,8 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
           });
           const msg = err instanceof Error ? err.message : String(err);
           get().pushToast("error", msg || "修改开机自启失败");
+        } finally {
+          set({ autostartBusy: false });
         }
       },
 
@@ -3754,6 +3924,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
       },
 
       refreshStaleSubscriptions: async () => {
+        if (get().leakGuard && !get().connected) return;
         const cutoff = Date.now() - 12 * 60 * 60 * 1000;
         const staleIds = get()
           .subscriptions.filter((sub) => !sub.updatedAt || sub.updatedAt <= cutoff)
@@ -3827,6 +3998,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
       setAutoRefreshSubs: (val) => set({ autoRefreshSubs: val }),
 
       setLeakGuard: async (enabled) => {
+        const prev = get().leakGuard;
         set({ leakGuard: enabled });
         try {
           const status = await resolveDeps.setLeakGuardEnabled(enabled);
@@ -3835,8 +4007,17 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
             leakGuardIntercepting: status.intercepting,
           });
         } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
-          get().pushToast("error", message || "断网保护切换失败");
+          set({ leakGuard: prev });
+          await refreshLeakGuardStatus();
+          const raw = err instanceof Error ? err.message : String(err);
+          const message = raw.includes("leak_guard_access_denied")
+            ? "开启或解除断网保护需要管理员权限"
+            : raw.includes("leak_guard_bfe_unavailable")
+              ? "Windows Base Filtering Engine (BFE) 服务未运行，无法武装断网保护"
+              : raw.includes("leak_guard_no_tun")
+                ? "当前配置未启用 TUN 入站，无法武装断网保护"
+                : raw || "断网保护切换失败";
+          get().pushToast("error", message);
         }
         syncTray();
       },
@@ -3848,11 +4029,16 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
           get().pushToast("info", "已解除出口锁定");
           return;
         }
+        if (get().switchingOutbound || get().outboundUnconfirmed) {
+          get().pushToast("error", "当前节点切换尚未确认，请稍后再锁定出口");
+          return;
+        }
         const refusal = exitLockEnableRefusal(get());
         if (refusal) {
           get().pushToast("error", refusal);
           return;
         }
+        clearPendingOutboundSwitch();
         set({ exitLock: true });
         syncTray();
         get().pushToast("success", "已锁定当前出口");
@@ -3894,6 +4080,10 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
         }
         if (pending.kind === "disable-tun") {
           await get().toggleTunMode("internal");
+          return;
+        }
+        if (pending.kind === "switch-to-sysproxy") {
+          await get().toggleSysProxy("internal");
           return;
         }
         await get().setRoutingMode("direct", "internal");

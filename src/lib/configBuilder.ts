@@ -224,13 +224,15 @@ export interface BuildSingBoxConfigInput {
   clashApiSecret?: string;
   /** 只放行这些来源。回环上的控制器还要允许私网预检，否则 WebView 访问 127.0.0.1 会被浏览器拦住。 */
   clashApiAllowedOrigins?: string[];
+  /** 锁定出口开关：true 且当前选中具体节点时，移除 auto/direct 候选并关闭直连模式规则。 */
+  exitLock?: boolean;
 }
 
 function isValidIpv4(ip: string): boolean {
   const parts = ip.split(".");
   if (parts.length !== 4) return false;
   for (const part of parts) {
-    if (!/^\d{1,3}$/.test(part)) return false;
+    if (!/^(0|[1-9]\d{0,2})$/.test(part)) return false;
     const n = Number(part);
     if (n < 0 || n > 255) return false;
   }
@@ -310,7 +312,8 @@ function parseIpOrCidr(raw: string): string | "invalid" | null {
 
 function normalizeDomainToken(raw: string): string {
   let cleaned = raw.trim().replace(/^[a-zA-Z]+:\/\//, "");
-  cleaned = cleaned.split("/")[0] ?? "";
+  cleaned = cleaned.split(/[/?#]/)[0] ?? "";
+  cleaned = cleaned.replace(/^[^@]+@/, "");
   if (cleaned.startsWith("[")) {
     const endBracket = cleaned.indexOf("]");
     if (endBracket !== -1) {
@@ -319,7 +322,12 @@ function normalizeDomainToken(raw: string): string {
   } else {
     cleaned = cleaned.split(":")[0] ?? "";
   }
-  cleaned = cleaned.replace(/^\*\./, "").replace(/^\./, "").trim().toLowerCase();
+  cleaned = cleaned
+    .replace(/^\*\./, "")
+    .replace(/^\./, "")
+    .replace(/\.+$/, "")
+    .trim()
+    .toLowerCase();
   return cleaned;
 }
 
@@ -870,6 +878,38 @@ export function nodeToSingBoxOutbound(
   };
 }
 
+export function hasValidProtocolConfig(node: ProxyNode): boolean {
+  if (!node || typeof node.server !== "string" || !node.server.trim()) return false;
+  if (
+    !Number.isInteger(node.serverPort) ||
+    node.serverPort < 1 ||
+    node.serverPort > 65535
+  ) {
+    return false;
+  }
+  if (node.protocol === "vless") {
+    return Boolean(node.vless && typeof node.vless.uuid === "string" && node.vless.uuid.trim());
+  }
+  if (node.protocol === "hysteria2") {
+    return Boolean(node.hysteria2 && typeof node.hysteria2.password === "string");
+  }
+  if (node.protocol === "shadowsocks") {
+    return Boolean(
+      node.shadowsocks &&
+        typeof node.shadowsocks.method === "string" &&
+        node.shadowsocks.method.trim() &&
+        typeof node.shadowsocks.password === "string",
+    );
+  }
+  if (node.protocol === "vmess") {
+    return Boolean(node.vmess && typeof node.vmess.uuid === "string" && node.vmess.uuid.trim());
+  }
+  if (node.protocol === "trojan") {
+    return Boolean(node.trojan && typeof node.trojan.password === "string");
+  }
+  return false;
+}
+
 /**
  * 将持久化选中的稳定节点 ID（或内置 "auto"/"direct"）解析为 sing-box / Clash selector 的内部 outbound tag
  */
@@ -886,6 +926,143 @@ export function resolveSelectedOutboundTag(
     (n) => n.id === selectedOutbound || n.tag === selectedOutbound,
   );
   return matched ? matched.tag : "auto";
+}
+
+function parseCidrBounds(
+  cidr: string,
+): { family: 4 | 6; start: bigint; end: bigint } | null {
+  const slash = cidr.indexOf("/");
+  if (slash === -1) return null;
+  const addr = cidr.slice(0, slash).trim();
+  const prefix = Number(cidr.slice(slash + 1).trim());
+  if (!Number.isInteger(prefix) || prefix < 0) return null;
+  if (addr.includes(".")) {
+    if (prefix > 32 || !isValidIpv4(addr)) return null;
+    const val = addr
+      .split(".")
+      .reduce((acc, part) => (acc << 8n) + BigInt(Number(part)), 0n);
+    const hostBits = BigInt(32 - prefix);
+    const mask = hostBits === 32n ? 0n : ((1n << 32n) - 1n) ^ ((1n << hostBits) - 1n);
+    const start = val & mask;
+    return { family: 4, start, end: start + (1n << hostBits) - 1n };
+  }
+  if (addr.includes(":") && prefix <= 128 && isValidIpv6(addr)) {
+    const halves = addr.toLowerCase().split("::");
+    const parseSide = (side: string): number[] => {
+      if (!side) return [];
+      const tokens = side.split(":");
+      const out: number[] = [];
+      for (let i = 0; i < tokens.length; i++) {
+        const tok = tokens[i]!;
+        if (tok.includes(".")) {
+          const v4 = tok
+            .split(".")
+            .reduce((acc, part) => (acc << 8n) + BigInt(Number(part)), 0n);
+          out.push(Number((v4 >> 16n) & 0xffffn), Number(v4 & 0xffffn));
+        } else {
+          out.push(parseInt(tok, 16));
+        }
+      }
+      return out;
+    };
+    let groups: number[];
+    if (halves.length === 2) {
+      const left = parseSide(halves[0]!);
+      const right = parseSide(halves[1]!);
+      groups = [
+        ...left,
+        ...Array<number>(Math.max(0, 8 - left.length - right.length)).fill(0),
+        ...right,
+      ];
+    } else {
+      groups = parseSide(addr.toLowerCase());
+    }
+    const val = groups.reduce((acc, g) => (acc << 16n) + BigInt(g), 0n);
+    const hostBits = BigInt(128 - prefix);
+    const mask = hostBits === 128n ? 0n : ((1n << 128n) - 1n) ^ ((1n << hostBits) - 1n);
+    const start = val & mask;
+    return { family: 6, start, end: start + (1n << hostBits) - 1n };
+  }
+  return null;
+}
+
+function formatCidrFromBounds(family: 4 | 6, start: bigint, prefix: number): string {
+  if (family === 4) {
+    const a = Number((start >> 24n) & 0xffn);
+    const b = Number((start >> 16n) & 0xffn);
+    const c = Number((start >> 8n) & 0xffn);
+    const d = Number(start & 0xffn);
+    return `${a}.${b}.${c}.${d}/${prefix}`;
+  }
+  const groups: string[] = [];
+  for (let i = 7; i >= 0; i--) {
+    groups.push(((start >> BigInt(i * 16)) & 0xffffn).toString(16));
+  }
+  return `${groups.join(":")}/${prefix}`;
+}
+
+function subtractCidrRanges(
+  baseCidrs: string[],
+  excludedCidrs: string[],
+): string[] {
+  const exclusions = excludedCidrs
+    .map(parseCidrBounds)
+    .filter((item): item is NonNullable<typeof item> => item !== null);
+  if (exclusions.length === 0) return baseCidrs;
+
+  const result: string[] = [];
+  for (const base of baseCidrs) {
+    const parsed = parseCidrBounds(base);
+    if (!parsed) {
+      result.push(base);
+      continue;
+    }
+    let segments: Array<{ start: bigint; end: bigint }> = [
+      { start: parsed.start, end: parsed.end },
+    ];
+    for (const ex of exclusions) {
+      if (ex.family !== parsed.family) continue;
+      const nextSegments: Array<{ start: bigint; end: bigint }> = [];
+      for (const seg of segments) {
+        if (ex.end < seg.start || ex.start > seg.end) {
+          nextSegments.push(seg);
+        } else {
+          if (seg.start < ex.start) {
+            nextSegments.push({ start: seg.start, end: ex.start - 1n });
+          }
+          if (ex.end < seg.end) {
+            nextSegments.push({ start: ex.end + 1n, end: seg.end });
+          }
+        }
+      }
+      segments = nextSegments;
+      if (segments.length === 0) break;
+    }
+    if (
+      segments.length === 1 &&
+      segments[0]!.start === parsed.start &&
+      segments[0]!.end === parsed.end
+    ) {
+      result.push(base);
+      continue;
+    }
+    const maxBits = parsed.family === 4 ? 32 : 128;
+    for (const seg of segments) {
+      let cur = seg.start;
+      while (cur <= seg.end) {
+        let hostBits = 0;
+        while (hostBits < maxBits) {
+          const nextSize = 1n << BigInt(hostBits + 1);
+          if ((cur & (nextSize - 1n)) !== 0n) break;
+          if (cur + nextSize - 1n > seg.end) break;
+          hostBits += 1;
+        }
+        result.push(formatCidrFromBounds(parsed.family, cur, maxBits - hostBits));
+        cur += 1n << BigInt(hostBits);
+      }
+    }
+  }
+  return result;
 }
 
 function isRoutableAutoCandidate(server: string): boolean {
@@ -910,7 +1087,7 @@ export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<strin
   const hy2BbrProfile = input.hy2BbrProfile ?? "standard";
 
   const normalizedNodes = ensureUniqueTags(
-    omitUnsupportedCertPinNodes(input.nodes),
+    omitUnsupportedCertPinNodes(input.nodes).filter(hasValidProtocolConfig),
   );
   const nodeTags = normalizedNodes.map((n) => n.tag);
   const routableAutoTags = normalizedNodes
@@ -922,15 +1099,23 @@ export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<strin
     nodeToSingBoxOutbound(n, brutalDown, brutalUp, hy2BbrProfile),
   );
 
-  const selectorCandidates =
-    nodeTags.length > 0 ? ["auto", ...nodeTags, "direct"] : ["direct"];
   const resolvedTag = resolveSelectedOutboundTag(
     normalizedNodes,
     input.selectedOutbound,
   );
+  const exitLockConcrete =
+    Boolean(input.exitLock) &&
+    resolvedTag !== "auto" &&
+    resolvedTag !== "direct" &&
+    nodeTags.includes(resolvedTag);
+  const selectorCandidates = exitLockConcrete
+    ? [resolvedTag]
+    : nodeTags.length > 0
+      ? ["auto", ...nodeTags, "direct"]
+      : ["direct"];
   const effectiveDefault = selectorCandidates.includes(resolvedTag)
     ? resolvedTag
-    : selectorCandidates[0];
+    : selectorCandidates[0]!;
 
   const outbounds: Record<string, unknown>[] = [
     {
@@ -942,7 +1127,7 @@ export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<strin
     },
   ];
 
-  if (autoCandidateTags.length > 0) {
+  if (!exitLockConcrete && autoCandidateTags.length > 0) {
     // 3m 低扰动自动择优，剔除机场顶部 127.0.0.1/0.0.0.0 等流量提示假节点，避免周期性高并发探测制造跳 Ping
     outbounds.push({
       type: "urltest",
@@ -961,6 +1146,16 @@ export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<strin
     tag: "direct",
     udp_fragment: true,
   });
+  outbounds.push({
+    type: "direct",
+    tag: "direct-local",
+    domain_resolver: "dns-local",
+    udp_fragment: true,
+  });
+
+  // 解析用户自定义黑白名单（支持 Clash 规则、域名后缀、精确域名、关键词、IPv4/IPv6 CIDR 与大小写不敏感 .exe 进程）
+  const forceProxy = parseCustomRuleLines(input.forceProxyText);
+  const forceDirect = parseCustomRuleLines(input.forceDirectText);
 
   // 入站：固定本地 Mixed 端口 + 按需动态注入 LayTun 虚拟网卡（MTU 1480 适配国内 PPPoE 1492 防分片/黑洞）
   const inbounds: Record<string, unknown>[] = [
@@ -976,6 +1171,24 @@ export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<strin
     // IPv6 拦截是隐式的：依赖 strict_route=true 且 address 不包含 IPv6。
     // 改其中任何一项时，必须同时改 P0-1 的 WFP 过滤器（按本地 IPv4 网段放行）
     // 和 egressGuard 回归测试，否则 TUN 下的 IPv6 会在内核不在时漏出。
+    // 从私网保留段中剔除用户显式 forceProxy.ipCidrs（如 10.8.0.0/16），同时始终保留回环与链路本地排除。
+    const subtractablePrivateExcludes = [
+      "10.0.0.0/8",
+      "100.64.0.0/10",
+      "172.16.0.0/12",
+      "192.168.0.0/16",
+      "fc00::/7",
+    ];
+    const alwaysPrivateExcludes = [
+      "127.0.0.0/8",
+      "169.254.0.0/16",
+      "fe80::/10",
+      "::1/128",
+    ];
+    const routeExcludeAddress = [
+      ...subtractCidrRanges(subtractablePrivateExcludes, forceProxy.ipCidrs),
+      ...alwaysPrivateExcludes,
+    ];
     inbounds.push({
       type: "tun",
       tag: "tun-in",
@@ -984,23 +1197,9 @@ export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<strin
       mtu: 1480,
       auto_route: true,
       strict_route: true,
-      route_exclude_address: [
-        "10.0.0.0/8",
-        "100.64.0.0/10",
-        "127.0.0.0/8",
-        "169.254.0.0/16",
-        "172.16.0.0/12",
-        "192.168.0.0/16",
-        "fc00::/7",
-        "fe80::/10",
-        "::1/128",
-      ],
+      route_exclude_address: routeExcludeAddress,
     });
   }
-
-  // 解析用户自定义黑白名单（支持 Clash 规则、域名后缀、精确域名、关键词、IPv4/IPv6 CIDR 与大小写不敏感 .exe 进程）
-  const forceProxy = parseCustomRuleLines(input.forceProxyText);
-  const forceDirect = parseCustomRuleLines(input.forceDirectText);
   const aiSuiteProxyEnabled = input.aiSuiteProxyEnabled ?? true;
   const dnsLeakProtection = input.dnsLeakProtection ?? true;
   const fakeIp = Boolean(input.tunMode && input.fakeIpEnabled);
@@ -1071,10 +1270,12 @@ export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<strin
       rcode: "NOERROR",
     });
   }
-  dnsRules.push({
-    clash_mode: "direct",
-    server: "dns-direct",
-  });
+  if (!exitLockConcrete) {
+    dnsRules.push({
+      clash_mode: "direct",
+      server: "dns-direct",
+    });
+  }
 
   if (forceDirectProcessRegexes.length > 0) {
     dnsRules.push({
@@ -1155,16 +1356,20 @@ export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<strin
     },
     {
       domain_suffix: PRIVATE_LOCAL_SUFFIXES,
-      outbound: "direct",
+      outbound: "direct-local",
     },
     {
       rule_set: "geosite-private",
-      outbound: "direct",
+      outbound: "direct-local",
     },
-    {
-      clash_mode: "direct",
-      outbound: "direct",
-    },
+    ...(exitLockConcrete
+      ? []
+      : [
+          {
+            clash_mode: "direct",
+            outbound: "direct",
+          },
+        ]),
   ];
 
   // 用户自定义：强制直连置顶（冲突时高于强制代理，且在 Global 全局代理模式下依然保护网银/内网/微信直连）
@@ -1461,14 +1666,13 @@ export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<strin
       },
       clash_api: {
         external_controller: `127.0.0.1:${clashApiPort}`,
-        default_mode: input.routingMode,
+        default_mode: exitLockConcrete && input.routingMode === "direct" ? "rule" : input.routingMode,
         ...(input.clashApiSecret ? { secret: input.clashApiSecret } : {}),
-        ...(input.clashApiAllowedOrigins && input.clashApiAllowedOrigins.length > 0
-          ? {
-              access_control_allow_origin: input.clashApiAllowedOrigins,
-              access_control_allow_private_network: true,
-            }
-          : {}),
+        access_control_allow_origin:
+          input.clashApiAllowedOrigins && input.clashApiAllowedOrigins.length > 0
+            ? input.clashApiAllowedOrigins
+            : ["http://tauri.localhost"],
+        access_control_allow_private_network: true,
       },
     },
   };

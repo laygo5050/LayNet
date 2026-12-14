@@ -108,8 +108,9 @@ function ipv4ToBigInt(ip: string): bigint | null {
   if (parts.length !== 4) return null;
   let acc = 0n;
   for (const part of parts) {
+    if (!/^(0|[1-9]\d{0,2})$/.test(part)) return null;
     const n = Number(part);
-    if (!Number.isInteger(n) || n < 0 || n > 255) return null;
+    if (n < 0 || n > 255) return null;
     acc = (acc << 8n) + BigInt(n);
   }
   return acc;
@@ -158,7 +159,9 @@ export function parseCidrRange(cidr: string): ParsedCidrRange | null {
   const slash = cidr.indexOf("/");
   if (slash === -1) return null;
   const addr = cidr.slice(0, slash).trim();
-  const prefix = Number(cidr.slice(slash + 1).trim());
+  const prefixRaw = cidr.slice(slash + 1).trim();
+  if (!/^\d{1,3}$/.test(prefixRaw)) return null;
+  const prefix = Number(prefixRaw);
   if (!Number.isInteger(prefix) || prefix < 0) return null;
 
   if (addr.includes(".")) {
@@ -414,14 +417,6 @@ export function analyzeRoutingRuleConflicts(
   const directHasDomainOrCidr = directRefs.some(
     (r) => r.kind !== "process",
   );
-  const directHasCidr = directRefs.some((r) => r.kind === "ip_cidr");
-  const proxyHasDomain = proxyRefs.some(
-    (r) => r.kind === "domain" || r.kind === "domain_suffix" || r.kind === "domain_keyword",
-  );
-  const proxyHasCidr = proxyRefs.some((r) => r.kind === "ip_cidr");
-  const directHasDomain = directRefs.some(
-    (r) => r.kind === "domain" || r.kind === "domain_suffix" || r.kind === "domain_keyword",
-  );
 
   if (directHasProc && proxyHasDomainOrCidr) {
     const firstDirectProc = directRefs.find((r) => r.kind === "process")!;
@@ -460,27 +455,41 @@ export function analyzeRoutingRuleConflicts(
     });
   }
 
-  if ((directHasCidr && proxyHasDomain) || (proxyHasCidr && directHasDomain)) {
-    const dSample =
-      directRefs.find((r) => r.kind === "ip_cidr") ??
-      directRefs.find((r) => r.kind !== "process")!;
-    const pSample =
-      proxyRefs.find((r) => r.kind !== "process" && r.kind !== dSample.kind) ??
-      proxyRefs[0]!;
-    if (dSample && pSample) {
-      pushConflict({
-        id: `c-cross-cidr-domain`,
-        severity: "possible",
-        category: "cross_dimension",
-        winner: dSample,
-        overridden: pSample,
-        summary: "跨维度（域名与 IP/CIDR）可能存在运行时重叠",
-        routeImpact:
-          "域名规则先于后续 resolve 后的目标 IP 判定；具体命中取决于运行时 DNS 解析出的 IP 是否落入对应 CIDR。",
-        dnsImpact:
-          "CIDR 规则不参与 DNS 解析分流，不能由 CIDR 直接推断域名的 DNS 解析路径。",
-      });
-    }
+  const directDomainSample = directRefs.find(
+    (r) => r.kind === "domain" || r.kind === "domain_suffix" || r.kind === "domain_keyword",
+  );
+  const directCidrSample = directRefs.find((r) => r.kind === "ip_cidr");
+  const proxyDomainSample = proxyRefs.find(
+    (r) => r.kind === "domain" || r.kind === "domain_suffix" || r.kind === "domain_keyword",
+  );
+  const proxyCidrSample = proxyRefs.find((r) => r.kind === "ip_cidr");
+
+  if (directDomainSample && proxyCidrSample) {
+    pushConflict({
+      id: "c-cross-direct-domain-proxy-cidr",
+      severity: "possible",
+      category: "cross_dimension",
+      winner: directDomainSample,
+      overridden: proxyCidrSample,
+      summary: "跨维度（强制直连域名与强制代理 IP/CIDR）可能存在运行时重叠",
+      routeImpact:
+        "域名规则在 resolve 前即命中「强制直连」，不会落入后续 resolve 后的强制代理 CIDR 规则。",
+      dnsImpact:
+        "CIDR 规则不参与 DNS 解析分流，强制直连域名仍走 dns-direct。",
+    });
+  } else if (directCidrSample && proxyDomainSample) {
+    pushConflict({
+      id: "c-cross-direct-cidr-proxy-domain",
+      severity: "possible",
+      category: "cross_dimension",
+      winner: proxyDomainSample,
+      overridden: directCidrSample,
+      summary: "跨维度（强制代理域名与强制直连 IP/CIDR）可能存在运行时重叠",
+      routeImpact:
+        "对域名访问而言，强制代理域名规则在 resolve 前即命中「proxy」；仅当直接连接目标 IP 且命中强制直连 CIDR 时才走直连。",
+      dnsImpact:
+        "CIDR 规则不参与 DNS 解析分流，强制代理域名仍优先走 dns-remote。",
+    });
   }
 
   const modeNotes: string[] = [];

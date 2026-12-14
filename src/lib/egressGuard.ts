@@ -109,9 +109,9 @@ export function countAiSuiteActiveConnections(
     const processHit = processes.some((name) => {
       if (processName === name) return true;
       return (
+        processPath === name ||
         processPath.endsWith(`\\${name}`) ||
-        processPath.endsWith(`/${name}`) ||
-        processPath.endsWith(name)
+        processPath.endsWith(`/${name}`)
       );
     });
     if (domainHit || processHit) count += 1;
@@ -119,7 +119,7 @@ export function countAiSuiteActiveConnections(
   return count;
 }
 
-export type TakeoverMode = "tun" | "system_proxy" | "disconnected";
+export type TakeoverMode = "tun" | "system_proxy" | "local_only" | "disconnected";
 export type LeakGuardPosture = "armed" | "enabled_inactive" | "off" | "intercepting";
 export type ExitLockPosture = "locked" | "unlocked" | "missing";
 export type StartupRecovery = "elevated_ready" | "standard" | "off";
@@ -131,7 +131,8 @@ export function describeTakeover(input: {
 }): TakeoverMode {
   if (!input.connected) return "disconnected";
   if (input.tunMode) return "tun";
-  return "system_proxy";
+  if (input.sysProxy) return "system_proxy";
+  return "local_only";
 }
 
 export function describeLeakGuard(input: {

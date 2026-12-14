@@ -102,7 +102,11 @@ pub fn summarize_physical_ipv6(adapters: &[AdapterV6Probe]) -> (&'static str, Ve
         if alias.is_empty() || alias.eq_ignore_ascii_case("LayTun") {
             continue;
         }
-        if adapter.if_type == 24 || adapter.if_type == 131 || adapter.tunnel {
+        if adapter.if_type == 24
+            || adapter.if_type == 53
+            || adapter.if_type == 131
+            || adapter.tunnel
+        {
             continue;
         }
         if adapter.ipv6.iter().any(|addr| is_global_unicast_ipv6(addr)) {
@@ -299,7 +303,7 @@ fn read_languages_from_registry() -> Option<Vec<String>> {
 fn read_windows_timezone() -> Result<String, String> {
     #[cfg(windows)]
     {
-        let out = Command::new("tzutil.exe")
+        let out = Command::new(crate::privilege::system32_exe("tzutil.exe"))
             .arg("/g")
             .creation_flags(CREATE_NO_WINDOW)
             .output()
@@ -331,7 +335,7 @@ fn read_windows_languages() -> Result<Vec<String>, String> {
             return Ok(langs);
         }
 
-        let out = Command::new("powershell.exe")
+        let out = Command::new(crate::privilege::powershell_exe())
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -550,7 +554,7 @@ pub fn set_windows_timezone(tz_id: &str) -> Result<(), String> {
     let validated = validate_windows_timezone(tz_id)?;
     #[cfg(windows)]
     {
-        let out = Command::new("tzutil.exe")
+        let out = Command::new(crate::privilege::system32_exe("tzutil.exe"))
             .args(["/s", validated])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
@@ -664,7 +668,7 @@ pub fn set_windows_languages(languages: &[String], exact_restore: bool) -> Resul
     {
         let script = build_set_languages_ps_script(&validated, exact_restore);
 
-        let out = Command::new("powershell.exe")
+        let out = Command::new(crate::privilege::powershell_exe())
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -703,7 +707,7 @@ pub fn set_windows_geo_id(geo_id: u32) -> Result<(), String> {
             "$ErrorActionPreference = 'Stop'; Set-WinHomeLocation -GeoId {}",
             valid_id
         );
-        let out = Command::new("powershell.exe")
+        let out = Command::new(crate::privilege::powershell_exe())
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -741,7 +745,7 @@ pub fn set_windows_locale(locale_name: &str) -> Result<(), String> {
             "$ErrorActionPreference = 'Stop'; Set-Culture '{}'",
             validated
         );
-        let out = Command::new("powershell.exe")
+        let out = Command::new(crate::privilege::powershell_exe())
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -775,7 +779,7 @@ pub fn sync_windows_clock() -> Result<(), String> {
     #[cfg(windows)]
     {
         let run_resync = || {
-            Command::new("w32tm.exe")
+            Command::new(crate::privilege::system32_exe("w32tm.exe"))
                 .args(["/resync", "/force"])
                 .creation_flags(CREATE_NO_WINDOW)
                 .output()
@@ -799,7 +803,7 @@ pub fn sync_windows_clock() -> Result<(), String> {
                 || combined.contains("未启动")
                 || combined.contains("1062")
             {
-                let _ = Command::new("net.exe")
+                let _ = Command::new(crate::privilege::system32_exe("net.exe"))
                     .args(["start", "w32time"])
                     .creation_flags(CREATE_NO_WINDOW)
                     .output();
@@ -925,17 +929,21 @@ pub fn fetch_probe_via_proxy(url: &str, port: u16) -> Result<ProxyProbeResponse,
 
     #[cfg(windows)]
     {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static PROBE_SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
         let header_path = std::env::temp_dir().join(format!(
-            "laynet-env-probe-{}-{}.txt",
+            "laynet-env-probe-{}-{}-{}.txt",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos())
-                .unwrap_or(0)
+                .unwrap_or(0),
+            seq
         ));
         let header_arg = header_path.to_string_lossy().to_string();
         let proxy_arg = format!("http://127.0.0.1:{}", port);
-        let out = Command::new("curl.exe")
+        let out = Command::new(crate::privilege::system32_exe("curl.exe"))
             .args([
                 "-sSLg",
                 "--fail",
@@ -1131,88 +1139,88 @@ fn read_readonly_env_signals_windows() -> ReadonlyEnvSignals {
 #[cfg(windows)]
 fn read_physical_ipv6() -> (String, Vec<String>) {
     use std::ptr::null_mut;
-    #[link(name = "iphlpapi")]
-    unsafe extern "system" {
-        fn GetAdaptersAddresses(
-            family: u32,
-            flags: u32,
-            reserved: *mut core::ffi::c_void,
-            addresses: *mut u8,
-            size: *mut u32,
-        ) -> u32;
-    }
-    const AF_UNSPEC: u32 = 0;
-    const ERROR_BUFFER_OVERFLOW: u32 = 111;
+    use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_NO_DATA};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows_sys::Win32::NetworkManagement::Ndis::{IfOperStatusUp, TUNNEL_TYPE_NONE};
+    use windows_sys::Win32::Networking::WinSock::{AF_INET6, AF_UNSPEC, SOCKADDR_IN6};
+
     unsafe {
         let mut size = 16_384u32;
-        let mut buffer = vec![0u8; size as usize];
+        let mut words = vec![0u64; (size as usize).div_ceil(8)];
         let mut code = GetAdaptersAddresses(
-            AF_UNSPEC,
+            AF_UNSPEC as u32,
             0,
             null_mut(),
-            buffer.as_mut_ptr(),
+            words.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
             &mut size,
         );
         if code == ERROR_BUFFER_OVERFLOW {
-            buffer.resize(size as usize, 0);
-            code = GetAdaptersAddresses(AF_UNSPEC, 0, null_mut(), buffer.as_mut_ptr(), &mut size);
+            words.resize((size as usize).div_ceil(8), 0);
+            code = GetAdaptersAddresses(
+                AF_UNSPEC as u32,
+                0,
+                null_mut(),
+                words.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
+                &mut size,
+            );
+        }
+        if code == ERROR_NO_DATA {
+            return ("absent".to_string(), Vec::new());
         }
         if code != 0 {
             return ("unknown".to_string(), Vec::new());
         }
         let mut probes = Vec::new();
-        let mut cursor = buffer.as_ptr();
-        let end = buffer.as_ptr().add(buffer.len());
+        let mut cursor = words.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
         for _ in 0..256 {
-            if cursor.is_null() || cursor >= end {
+            if cursor.is_null() {
                 break;
             }
-            let next = *(cursor.add(8) as *const *const u8);
-            let friendly = *(cursor.add(72) as *const *const u16);
-            let if_type = *(cursor.add(100) as *const u32);
-            let mut ipv6 = Vec::new();
-            let mut unicast = *(cursor.add(24) as *const *const u8);
-            for _ in 0..64 {
-                if unicast.is_null() {
-                    break;
-                }
-                let sockaddr = *(unicast.add(16) as *const *const u8);
-                let sock_len = *(unicast.add(24) as *const i32);
-                if !sockaddr.is_null() && sock_len >= 28 {
-                    let family = *(sockaddr as *const u16);
-                    if family == 23 {
-                        let mut addr = [0u8; 16];
-                        std::ptr::copy_nonoverlapping(sockaddr.add(8), addr.as_mut_ptr(), 16);
-                        ipv6.push(addr);
-                    }
-                }
-                unicast = *(unicast.add(8) as *const *const u8);
-            }
-            let alias = if friendly.is_null() {
-                String::new()
-            } else {
-                let mut chars = Vec::new();
-                let mut index = 0usize;
-                while index < 256 {
-                    let ch = *friendly.add(index);
-                    if ch == 0 {
+            let adapter = &*cursor;
+            if adapter.OperStatus == IfOperStatusUp {
+                let mut ipv6 = Vec::new();
+                let mut unicast = adapter.FirstUnicastAddress;
+                for _ in 0..64 {
+                    if unicast.is_null() {
                         break;
                     }
-                    chars.push(ch);
-                    index += 1;
+                    let uni = &*unicast;
+                    let sockaddr = uni.Address.lpSockaddr;
+                    let sock_len = uni.Address.iSockaddrLength;
+                    if !sockaddr.is_null()
+                        && sock_len >= std::mem::size_of::<SOCKADDR_IN6>() as i32
+                        && (*sockaddr).sa_family == AF_INET6
+                    {
+                        let addr6 = &*(sockaddr as *const SOCKADDR_IN6);
+                        ipv6.push(addr6.sin6_addr.u.Byte);
+                    }
+                    unicast = uni.Next;
                 }
-                String::from_utf16_lossy(&chars)
-            };
-            probes.push(AdapterV6Probe {
-                alias,
-                if_type,
-                tunnel: false,
-                ipv6,
-            });
-            if next.is_null() {
-                break;
+                let alias = if adapter.FriendlyName.is_null() {
+                    String::new()
+                } else {
+                    let mut chars = Vec::new();
+                    let mut index = 0usize;
+                    while index < 256 {
+                        let ch = *adapter.FriendlyName.add(index);
+                        if ch == 0 {
+                            break;
+                        }
+                        chars.push(ch);
+                        index += 1;
+                    }
+                    String::from_utf16_lossy(&chars)
+                };
+                probes.push(AdapterV6Probe {
+                    alias,
+                    if_type: adapter.IfType,
+                    tunnel: adapter.TunnelType != TUNNEL_TYPE_NONE,
+                    ipv6,
+                });
             }
-            cursor = next;
+            cursor = adapter.Next;
         }
         let (status, aliases) = summarize_physical_ipv6(&probes);
         (status.to_string(), aliases)

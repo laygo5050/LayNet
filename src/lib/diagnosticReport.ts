@@ -20,7 +20,7 @@ import type { NetworkQualitySummary } from "./networkQuality";
 
 export const APP_VERSION = "0.1.1";
 
-const SAFE_REASON_CODE_RE = /^[a-z0-9_:-]{1,64}$/i;
+const SAFE_REASON_CODE_RE = /^[a-z][a-z0-9_]{1,47}$/;
 
 function sanitizeReasonCode(raw: string | undefined | null): string {
   if (!raw) return "unspecified";
@@ -309,17 +309,17 @@ export function buildSanitizedDiagnosticReport(
       recentEventReasonCodes,
     },
     reasonCodes: Array.from(reasonCodeSet),
-    posture: input.posture ?? {
-      leakGuard: "off",
-      exitLock: "unlocked",
-      intercepting: false,
-      displayLanguage: "unknown",
-      autoTimezone: "unknown",
-      locationConsent: "unknown",
-      physicalIpv6: "unknown",
-      geoCrossCheck: "not_run",
-      geoCrossCheckSources: 0,
-      startupRecovery: "off",
+    posture: {
+      leakGuard: input.posture?.leakGuard ?? "off",
+      exitLock: input.posture?.exitLock ?? "unlocked",
+      intercepting: Boolean(input.posture?.intercepting),
+      displayLanguage: input.posture?.displayLanguage ?? "unknown",
+      autoTimezone: input.posture?.autoTimezone ?? "unknown",
+      locationConsent: input.posture?.locationConsent ?? "unknown",
+      physicalIpv6: input.posture?.physicalIpv6 ?? "unknown",
+      geoCrossCheck: input.posture?.geoCrossCheck ?? "not_run",
+      geoCrossCheckSources: Number(input.posture?.geoCrossCheckSources) || 0,
+      startupRecovery: input.posture?.startupRecovery ?? "off",
     },
   };
 }

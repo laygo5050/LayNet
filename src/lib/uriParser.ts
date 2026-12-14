@@ -14,6 +14,78 @@ const SUPPORTED_SCHEMES = [
   "vmess://",
 ];
 
+export const UTLS_NAMES = new Set([
+  "chrome",
+  "firefox",
+  "safari",
+  "ios",
+  "android",
+  "edge",
+  "360",
+  "qq",
+  "random",
+  "randomized",
+  "chrome_psk",
+  "chrome_psk_shuffle",
+  "chrome_padding",
+  "chrome_pq",
+  "chrome_pq_psk",
+  "ios_auto",
+  "hellchrome",
+]);
+
+export const SUPPORTED_SS_CIPHERS = new Set([
+  "2022-blake3-aes-128-gcm",
+  "2022-blake3-aes-256-gcm",
+  "2022-blake3-chacha20-poly1305",
+  "aes-128-gcm",
+  "aes-192-gcm",
+  "aes-256-gcm",
+  "chacha20-ietf-poly1305",
+  "xchacha20-ietf-poly1305",
+  "none",
+]);
+
+export function normalizeUtlsFingerprint(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const lower = value.trim().toLowerCase();
+  return UTLS_NAMES.has(lower) ? lower : undefined;
+}
+
+export function normalizeVlessFlow(
+  value: unknown,
+): { flow?: string; unsupported: boolean } {
+  if (typeof value !== "string") return { unsupported: false };
+  const trimmed = value.trim().toLowerCase();
+  if (!trimmed) return { unsupported: false };
+  if (trimmed === "xtls-rprx-vision" || trimmed === "xtls-rprx-vision-udp443") {
+    return { flow: "xtls-rprx-vision", unsupported: false };
+  }
+  return { unsupported: true };
+}
+
+export function normalizePacketEncoding(value: unknown): string {
+  if (typeof value !== "string") return "xudp";
+  const lower = value.trim().toLowerCase();
+  if (lower === "packetaddr") return "packetaddr";
+  if (lower === "none") return "";
+  return "xudp";
+}
+
+export function stripEarlyData(path: string): { path: string; earlyData?: number } {
+  const matched = path.match(/^(.*?)(?:\?|&)ed=(\d+)(.*)$/i);
+  if (!matched) return { path };
+  const prefix = matched[1] || "/";
+  const rest = matched[3] ? matched[3].replace(/^[?&]/, "") : "";
+  const sep = prefix.includes("?") ? "&" : "?";
+  const suffix = rest ? `${sep}${rest}` : "";
+  const earlyData = Number(matched[2]);
+  return {
+    path: `${prefix}${suffix}` || "/",
+    ...(earlyData > 0 ? { earlyData } : {}),
+  };
+}
+
 const VMESS_SECURITY = new Set([
   "auto",
   "aes-128-gcm",
@@ -89,6 +161,18 @@ export function normalizeMportToSingBox(mportRaw: string): string[] {
   return result;
 }
 
+function durationToMs(duration: string): number {
+  const m = duration.match(/^(\d+(?:\.\d+)?)(ms|s|m|h)$/);
+  if (!m) return 0;
+  const n = Number(m[1]);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  const unit = m[2];
+  if (unit === "ms") return n;
+  if (unit === "s") return n * 1000;
+  if (unit === "m") return n * 60_000;
+  return n * 3_600_000;
+}
+
 /** Clash `hop-interval` 或分享链接 `hop`。纯数字按秒，结果是 sing-box duration。 */
 export function normalizeHopInterval(value: unknown): string | undefined {
   if (typeof value === "number" && Number.isFinite(value) && value > 0) {
@@ -101,7 +185,9 @@ export function normalizeHopInterval(value: unknown): string | undefined {
     const seconds = Number(compact);
     return seconds > 0 ? `${compact}s` : undefined;
   }
-  if (/^\d+(\.\d+)?(ms|s|m|h)$/.test(compact)) return compact;
+  if (/^\d+(\.\d+)?(ms|s|m|h)$/.test(compact) && durationToMs(compact) > 0) {
+    return compact;
+  }
   return undefined;
 }
 
@@ -124,26 +210,29 @@ export function parseHopIntervalRange(
   hopRaw: unknown,
   hopMaxRaw?: unknown,
 ): { hopInterval?: string; hopIntervalMax?: string } {
+  const resolvePair = (minRaw: unknown, maxRaw: unknown) => {
+    const hopInterval = normalizeHopInterval(minRaw);
+    const rawMax = hopInterval ? normalizeHopInterval(maxRaw) : undefined;
+    const hopIntervalMax =
+      hopInterval && rawMax && durationToMs(rawMax) > durationToMs(hopInterval)
+        ? rawMax
+        : undefined;
+    return {
+      ...(hopInterval ? { hopInterval } : {}),
+      ...(hopIntervalMax ? { hopIntervalMax } : {}),
+    };
+  };
+
   if (typeof hopRaw === "string") {
     const compact = hopRaw.trim().replace(/\s+/g, "");
     const rangeMatch = compact.match(
       /^(\d+(?:\.\d+)?(?:ms|s|m|h)?)-(\d+(?:\.\d+)?(?:ms|s|m|h)?)$/,
     );
     if (rangeMatch) {
-      const hopInterval = normalizeHopInterval(rangeMatch[1]);
-      const hopIntervalMax = normalizeHopInterval(rangeMatch[2]);
-      return {
-        ...(hopInterval ? { hopInterval } : {}),
-        ...(hopInterval && hopIntervalMax ? { hopIntervalMax } : {}),
-      };
+      return resolvePair(rangeMatch[1], rangeMatch[2]);
     }
   }
-  const hopInterval = normalizeHopInterval(hopRaw);
-  const hopIntervalMax = hopInterval ? normalizeHopInterval(hopMaxRaw) : undefined;
-  return {
-    ...(hopInterval ? { hopInterval } : {}),
-    ...(hopIntervalMax ? { hopIntervalMax } : {}),
-  };
+  return resolvePair(hopRaw, hopMaxRaw);
 }
 
 interface ParsedTransportResult {
@@ -177,19 +266,10 @@ function parseTransport(params: URLSearchParams): ParsedTransportResult {
   }
 
   if (netType === "ws" || netType === "websocket") {
-    let rawPath = safeDecodeURIComponent(params.get("path") || "/");
-    let maxEarlyData: number | undefined;
-    let earlyDataHeaderName: string | undefined;
-
-    // 兼容常见 ?ed=2048 Early Data 写法并剥离出干净 path
-    const edMatch = rawPath.match(/^(.*?)(?:\?|&)ed=(\d+)(.*)$/i);
-    if (edMatch) {
-      const prefix = edMatch[1] || "/";
-      const suffix = edMatch[3] ? `?${edMatch[3].replace(/^[?&]/, "")}` : "";
-      rawPath = prefix + suffix;
-      maxEarlyData = Number(edMatch[2]);
-      earlyDataHeaderName = "Sec-WebSocket-Protocol";
-    }
+    const stripped = stripEarlyData(safeDecodeURIComponent(params.get("path") || "/"));
+    let rawPath = stripped.path;
+    const maxEarlyData = stripped.earlyData;
+    const earlyDataHeaderName = maxEarlyData ? "Sec-WebSocket-Protocol" : undefined;
     if (!rawPath.startsWith("/")) {
       rawPath = `/${rawPath}`;
     }
@@ -208,14 +288,8 @@ function parseTransport(params: URLSearchParams): ParsedTransportResult {
   }
 
   if (netType === "httpupgrade") {
-    let rawPath = safeDecodeURIComponent(params.get("path") || "/");
-    // httpupgrade 剥离可能附带的 ?ed= 参数，sing-box v1.14 使用独立 type: "httpupgrade"
-    const edMatch = rawPath.match(/^(.*?)(?:\?|&)ed=(\d+)(.*)$/i);
-    if (edMatch) {
-      const prefix = edMatch[1] || "/";
-      const suffix = edMatch[3] ? `?${edMatch[3].replace(/^[?&]/, "")}` : "";
-      rawPath = prefix + suffix;
-    }
+    const stripped = stripEarlyData(safeDecodeURIComponent(params.get("path") || "/"));
+    let rawPath = stripped.path;
     if (!rawPath.startsWith("/")) {
       rawPath = `/${rawPath}`;
     }
@@ -265,23 +339,36 @@ function splitHostPort(hostPortStr: string, defaultPort = 443): {
   const trimmed = hostPortStr.trim();
   if (!trimmed) return null;
 
+  const parseValidPort = (raw: string): number | null => {
+    if (!/^\d+$/.test(raw)) return null;
+    const p = Number(raw);
+    return Number.isInteger(p) && p >= 1 && p <= 65535 ? p : null;
+  };
+
   // IPv6: [2001:db8::1]:443 或 [2001:db8::1]:20000-40000
   if (trimmed.startsWith("[")) {
     const closeIdx = trimmed.indexOf("]");
     if (closeIdx === -1) return null;
     const host = trimmed.slice(1, closeIdx);
+    if (!host) return null;
     const rest = trimmed.slice(closeIdx + 1);
-    if (!rest.startsWith(":")) {
+    if (!rest) {
       return { host, port: defaultPort };
     }
+    if (!rest.startsWith(":")) {
+      return null;
+    }
     const portSpec = rest.slice(1);
-    if (/^\d+$/.test(portSpec)) {
-      return { host, port: Number(portSpec) };
+    const exactPort = parseValidPort(portSpec);
+    if (exactPort !== null) {
+      return { host, port: exactPort };
     }
     const firstNum = portSpec.match(/^(\d+)/);
+    const firstPort = firstNum ? parseValidPort(firstNum[1]!) : null;
+    if (firstPort === null) return null;
     return {
       host,
-      port: firstNum ? Number(firstNum[1]) : defaultPort,
+      port: firstPort,
       inlineMport: portSpec,
     };
   }
@@ -290,15 +377,23 @@ function splitHostPort(hostPortStr: string, defaultPort = 443): {
   if (colonIdx === -1) {
     return { host: trimmed, port: defaultPort };
   }
+  // 拒绝未加方括号的多冒号裸 IPv6 地址（如 2001:db8::1）
+  if (trimmed.indexOf(":") !== colonIdx) {
+    return null;
+  }
   const host = trimmed.slice(0, colonIdx);
   const portSpec = trimmed.slice(colonIdx + 1);
-  if (/^\d+$/.test(portSpec)) {
-    return { host, port: Number(portSpec) };
+  if (!host) return null;
+  const exactPort = parseValidPort(portSpec);
+  if (exactPort !== null) {
+    return { host, port: exactPort };
   }
   const firstNum = portSpec.match(/^(\d+)/);
+  const firstPort = firstNum ? parseValidPort(firstNum[1]!) : null;
+  if (firstPort === null) return null;
   return {
     host,
-    port: firstNum ? Number(firstNum[1]) : defaultPort,
+    port: firstPort,
     inlineMport: portSpec,
   };
 }
@@ -364,14 +459,18 @@ function parseVlessUri(uri: string): ProxyNode | null {
   if (!parsed || !parsed.userinfo) return null;
 
   const { userinfo: uuid, host, port, params, remark } = parsed;
+  const encryption = (params.get("encryption") || "none").trim().toLowerCase();
+  if (encryption !== "none") return null;
+
   const security = (params.get("security") || "none").toLowerCase();
   const isReality = security === "reality" || Boolean(params.get("pbk"));
   const isTls = isReality || security === "tls" || security === "xtls";
 
   const sni = params.get("sni") || params.get("peer") || undefined;
-  const fp = params.get("fp") || (isReality ? "chrome" : undefined);
-  const flow = params.get("flow") || undefined;
-  const packetEncoding = params.get("packetEncoding") || "xudp";
+  const fp = normalizeUtlsFingerprint(params.get("fp")) ?? (isReality ? "chrome" : undefined);
+  const flowResult = normalizeVlessFlow(params.get("flow"));
+  if (flowResult.unsupported) return null;
+  const packetEncoding = normalizePacketEncoding(params.get("packetEncoding"));
   const insecure =
     params.get("allowInsecure") === "1" ||
     params.get("allowInsecure") === "true" ||
@@ -409,7 +508,7 @@ function parseVlessUri(uri: string): ProxyNode | null {
     rawUri: uri,
     vless: {
       uuid,
-      flow: transport ? undefined : flow,
+      flow: transport ? undefined : flowResult.flow,
       packetEncoding,
       tlsEnabled: isTls,
       serverName: sni || (isTls ? host : undefined),
@@ -592,11 +691,13 @@ function parseHysteria2Uri(uri: string): ProxyNode | null {
     params.get("allowInsecure") === "1" ||
     params.get("allowInsecure") === "true";
 
-  const obfsType = (params.get("obfs") || "").toLowerCase();
+  const obfsType = (params.get("obfs") || "").trim().toLowerCase();
+  if (obfsType && obfsType !== "salamander") return null;
   const obfsPassword =
     obfsType === "salamander"
-      ? params.get("obfs-password") || params.get("obfsParam") || ""
+      ? (params.get("obfs-password") || params.get("obfsParam") || "").trim()
       : undefined;
+  if (obfsType === "salamander" && !obfsPassword) return null;
 
   const alpnRaw = params.get("alpn");
   const alpn = alpnRaw
@@ -608,8 +709,8 @@ function parseHysteria2Uri(uri: string): ProxyNode | null {
 
   const upRaw = Number(params.get("upmbps") || params.get("up") || "");
   const downRaw = Number(params.get("downmbps") || params.get("down") || "");
-  const upMbps = Number.isFinite(upRaw) && upRaw > 0 ? upRaw : undefined;
-  const downMbps = Number.isFinite(downRaw) && downRaw > 0 ? downRaw : undefined;
+  const upMbps = Number.isFinite(upRaw) && upRaw > 0 ? Math.round(upRaw) : undefined;
+  const downMbps = Number.isFinite(downRaw) && downRaw > 0 ? Math.round(downRaw) : undefined;
   const { hopInterval, hopIntervalMax } = parseHopIntervalRange(
     params.get("hop") || params.get("hop-interval") || "",
     params.get("hop_max") ||
@@ -671,6 +772,12 @@ function parseShadowsocksUri(uri: string): ProxyNode | null {
       decodeBase64Utf8(body) ?? decodeBase64Utf8(safeDecodeURIComponent(body));
     if (!decodedAll || !decodedAll.includes("@")) return null;
     body = decodedAll.trim();
+    const innerQ = body.indexOf("?");
+    if (innerQ !== -1) {
+      if (!queryStr) queryStr = body.slice(innerQ + 1);
+      body = body.slice(0, innerQ);
+    }
+    body = body.replace(/\/$/, "");
   }
 
   const atIdx = body.lastIndexOf("@");
@@ -687,9 +794,9 @@ function parseShadowsocksUri(uri: string): ProxyNode | null {
 
   const colonIdx = userPart.indexOf(":");
   if (colonIdx === -1) return null;
-  const method = userPart.slice(0, colonIdx).trim();
+  const method = userPart.slice(0, colonIdx).trim().toLowerCase();
   const password = userPart.slice(colonIdx + 1);
-  if (!method) return null;
+  if (!method || !SUPPORTED_SS_CIPHERS.has(method)) return null;
 
   const hp = splitHostPort(hostPortPart, 8388);
   if (!hp || !hp.host) return null;
@@ -701,11 +808,18 @@ function parseShadowsocksUri(uri: string): ProxyNode | null {
   if (pluginParam) {
     const decodedPlugin = safeDecodeURIComponent(pluginParam);
     const semiIdx = decodedPlugin.indexOf(";");
+    const rawPlugin = (semiIdx !== -1 ? decodedPlugin.slice(0, semiIdx) : decodedPlugin)
+      .trim()
+      .toLowerCase();
+    if (rawPlugin === "simple-obfs" || rawPlugin === "obfs" || rawPlugin === "obfs-local") {
+      plugin = "obfs-local";
+    } else if (rawPlugin === "v2ray-plugin") {
+      plugin = "v2ray-plugin";
+    } else if (rawPlugin) {
+      return null;
+    }
     if (semiIdx !== -1) {
-      plugin = decodedPlugin.slice(0, semiIdx);
       pluginOpts = decodedPlugin.slice(semiIdx + 1);
-    } else {
-      plugin = decodedPlugin;
     }
   }
 
@@ -758,7 +872,8 @@ export type VmessParseResult =
  * kcp、quic、xhttp 以及 TCP 的 HTTP 头混淆不能降级成裸 TCP。
  */
 export function parseVmessShareJson(payload: Record<string, unknown>): VmessParseResult {
-  const server = typeof payload.add === "string" ? payload.add.trim() : "";
+  const serverRaw = typeof payload.add === "string" ? payload.add.trim() : "";
+  const server = serverRaw.replace(/^\[(.+)\]$/, "$1");
   const port = readLooseInt(payload.port);
   const uuid = typeof payload.id === "string" ? payload.id.trim() : "";
   if (!server || port === null || port < 1 || port > 65535 || !uuid) {
@@ -786,11 +901,23 @@ export function parseVmessShareJson(payload: Record<string, unknown>): VmessPars
       return { ok: false, reason: `VMess 使用了不支持的传输层 ${headerType}，已跳过` };
     }
   } else if (net === "ws" || net === "websocket") {
-    let rawPath = path || "/";
+    const stripped = stripEarlyData(path || "/");
+    let rawPath = stripped.path || "/";
     if (!rawPath.startsWith("/")) rawPath = `/${rawPath}`;
-    transport = { type: "ws", path: rawPath, ...(host ? { host } : {}) };
+    transport = {
+      type: "ws",
+      path: rawPath,
+      ...(host ? { host } : {}),
+      ...(stripped.earlyData && stripped.earlyData > 0
+        ? {
+            maxEarlyData: stripped.earlyData,
+            earlyDataHeaderName: "Sec-WebSocket-Protocol",
+          }
+        : {}),
+    };
   } else if (net === "httpupgrade") {
-    let rawPath = path || "/";
+    const stripped = stripEarlyData(path || "/");
+    let rawPath = stripped.path || "/";
     if (!rawPath.startsWith("/")) rawPath = `/${rawPath}`;
     transport = { type: "httpupgrade", path: rawPath, ...(host ? { host } : {}) };
   } else if (net === "grpc" || net === "gun") {
@@ -806,15 +933,16 @@ export function parseVmessShareJson(payload: Record<string, unknown>): VmessPars
   }
 
   const tlsEnabled = readLooseBool(payload.tls);
+  const firstHost = host.split(",")[0]?.trim() ?? "";
   const sni =
     (typeof payload.sni === "string" && payload.sni.trim()) ||
-    (tlsEnabled ? host || server : "");
+    (tlsEnabled ? firstHost || server : "");
   const alpnRaw = typeof payload.alpn === "string" ? payload.alpn : "";
   const alpn = alpnRaw
     .split(",")
     .map((item) => item.trim())
     .filter(Boolean);
-  const fingerprint = typeof payload.fp === "string" ? payload.fp.trim() : "";
+  const fingerprint = normalizeUtlsFingerprint(payload.fp) ?? "";
   const insecure = readLooseBool(payload.allowInsecure) || readLooseBool(payload.insecure);
   const remark = typeof payload.ps === "string" ? payload.ps.trim() : "";
   const name = remark || `VMess ${server}:${port}`;
@@ -873,7 +1001,7 @@ function parseTrojanUri(uri: string): ProxyNode | null {
     params.get("allowInsecure") === "true" ||
     params.get("insecure") === "1" ||
     params.get("insecure") === "true";
-  const fp = params.get("fp") || undefined;
+  const fp = normalizeUtlsFingerprint(params.get("fp"));
 
   const alpnRaw = params.get("alpn");
   const alpn = alpnRaw
@@ -1019,6 +1147,7 @@ export const RESERVED_OUTBOUND_TAGS = new Set([
   "proxy",
   "auto",
   "direct",
+  "direct-local",
   "dns-hosts",
   "dns-local",
   "dns-direct",
@@ -1068,13 +1197,17 @@ export function rebuildHysteria2RawUri(
   }
   if (patch.downMbps && patch.downMbps > 0) {
     params.set("downmbps", String(patch.downMbps));
+    params.delete("down");
   } else {
     params.delete("downmbps");
+    params.delete("down");
   }
   if (patch.upMbps && patch.upMbps > 0) {
     params.set("upmbps", String(patch.upMbps));
+    params.delete("up");
   } else {
     params.delete("upmbps");
+    params.delete("up");
   }
 
   const qs = params.toString();

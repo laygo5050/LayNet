@@ -66,9 +66,8 @@ fn to_wide(s: &str) -> Vec<u16> {
 }
 
 #[cfg(windows)]
-fn notify_environment_change() {
-    // 异步广播 WM_SETTINGCHANGE，彻底避免后台存在假死顶层窗口时阻塞主线程数秒
-    let _ = std::thread::spawn(|| unsafe {
+fn notify_environment_change_inline() {
+    unsafe {
         let env_wide = to_wide("Environment");
         let mut result: usize = 0;
         SendMessageTimeoutW(
@@ -80,7 +79,23 @@ fn notify_environment_change() {
             150,
             &mut result,
         );
+    }
+}
+
+#[cfg(windows)]
+fn notify_environment_change() {
+    // 异步广播 WM_SETTINGCHANGE，彻底避免后台存在假死顶层窗口时阻塞主线程数秒
+    let _ = std::thread::spawn(|| {
+        notify_environment_change_inline();
     });
+}
+
+/// 供退出和 `--release-proxy` 同步广播 `Environment` 变更，避免进程立即退出丢消息。
+pub fn notify_environment_change_sync() {
+    #[cfg(windows)]
+    {
+        notify_environment_change_inline();
+    }
 }
 
 #[cfg(windows)]

@@ -585,3 +585,17 @@ test("sing-box 1.15 feasibility probe confirms /dns/query returns Server=interna
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("regression: parseSingBoxDnsLogLine parses cached QTYPE and isFakeIpAddress handles canonical IPv6 /48", () => {
+  const cached = parseSingBoxDnsLogLine(
+    "dns: cached A example.com. NOERROR 60",
+  );
+  assert.equal(cached.kind, "exchanged");
+  assert.equal(cached.domain, "example.com");
+
+  assert.equal(isFakeIpAddress("198.19.1.2"), true);
+  assert.equal(isFakeIpAddress("198.19.999.1"), false);
+  assert.equal(isFakeIpAddress("2001:2::1"), true);
+  assert.equal(isFakeIpAddress("2001:2:0:1::1"), true);
+  assert.equal(isFakeIpAddress("2001:0002:0001::1"), false);
+});

@@ -1263,3 +1263,77 @@ test("setDnsLeakProtection reports rollback, offline save, cancel, and precheck 
     app.dispose();
   }
 });
+
+test("regression: exitLock config enforcement, direct-local private routing, malformed node filtering, leading-zero IPv4, and overlay CIDR subtraction pass laynet-core check", () => {
+  const valid = parseSingleShareUri("trojan://demo@node.example:443#Demo");
+  assert.ok(valid);
+  const malformed = {
+    id: "bad-node",
+    tag: "node-bad-node",
+    name: "Broken",
+    protocol: "vless" as const,
+    server: "broken.example",
+    serverPort: 443,
+    rawUri: "vless://broken",
+  };
+
+  const cfg = buildSingBoxConfig({
+    nodes: [valid, malformed],
+    selectedOutbound: valid.id,
+    routingMode: "rule",
+    tunMode: true,
+    exitLock: true,
+    forceProxyText: "10.8.0.0/16\n192.168.001.001",
+    forceDirectText: "",
+  });
+
+  const outbounds = cfg.outbounds as Array<Record<string, unknown>>;
+  const proxySelector = outbounds.find((o) => o.tag === "proxy");
+  assert.deepEqual(proxySelector?.outbounds, [valid.tag]);
+  assert.equal(outbounds.some((o) => o.tag === "auto"), false);
+  assert.equal(outbounds.some((o) => o.tag === malformed.tag), false);
+  const directLocal = outbounds.find((o) => o.tag === "direct-local");
+  assert.equal(directLocal?.domain_resolver, "dns-local");
+
+  const dnsRules = (cfg.dns as { rules: Array<Record<string, unknown>> }).rules;
+  assert.equal(dnsRules.some((r) => r.clash_mode === "direct"), false);
+
+  const routeRules = (cfg.route as { rules: Array<Record<string, unknown>> }).rules;
+  assert.equal(routeRules.some((r) => r.clash_mode === "direct"), false);
+  assert.equal(
+    routeRules.some((r) => r.rule_set === "geosite-private" && r.outbound === "direct-local"),
+    true,
+  );
+  assert.equal(
+    routeRules.some((r) => Array.isArray(r.ip_cidr) && r.ip_cidr.includes("192.168.001.001/32")),
+    false,
+  );
+
+  const tun = (cfg.inbounds as Array<Record<string, unknown>>).find((i) => i.type === "tun");
+  const excluded = (tun?.route_exclude_address as string[]) ?? [];
+  assert.equal(excluded.includes("10.0.0.0/8"), false);
+  assert.equal(excluded.includes("10.8.0.0/16"), false);
+  assert.ok(excluded.includes("127.0.0.0/8"));
+
+  const coreBin = path.resolve(
+    process.cwd(),
+    "src-tauri",
+    "binaries",
+    "laynet-core-x86_64-pc-windows-msvc.exe",
+  );
+  if (fs.existsSync(coreBin)) {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "laynet-exitlock-check-"));
+    try {
+      const cfgPath = path.join(tmpDir, "exitlock-tun.json");
+      fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
+      const res = spawnSync(coreBin, ["check", "-c", cfgPath, "-D", tmpDir], {
+        encoding: "utf8",
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      assert.equal(res.status, 0, res.stderr || res.stdout);
+      assert.equal((res.stderr ?? "").trim(), "");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
+});

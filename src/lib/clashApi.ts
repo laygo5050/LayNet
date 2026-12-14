@@ -75,16 +75,17 @@ async function clashFetch(url: string, init?: RequestInit): Promise<Response> {
 export async function waitForClashApiReady(timeoutMs = 15000): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 600);
     try {
-      const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 600);
       const res = await clashFetch(`${CLASH_HTTP_BASE}/version`, {
         signal: ctrl.signal,
       });
-      clearTimeout(timer);
       if (res.ok) return true;
     } catch {
       // 继续轮询等待启动完成
+    } finally {
+      clearTimeout(timer);
     }
     await new Promise((r) => setTimeout(r, 140));
   }
@@ -169,13 +170,19 @@ export async function fetchCurrentRoutingMode(): Promise<RoutingMode | null> {
 /**
  * 单次拉取当前连接与累计流量快照（用于重建窗口时零延迟恢复累计值，无需常开 /connections WS）
  */
-export async function fetchConnectionsSnapshot(): Promise<{
+export async function fetchConnectionsSnapshot(
+  timeoutMs = 1500,
+): Promise<{
   connections: ClashConnection[];
   uploadTotal: number;
   downloadTotal: number;
 } | null> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const res = await clashFetch(`${CLASH_HTTP_BASE}/connections`);
+    const res = await clashFetch(`${CLASH_HTTP_BASE}/connections`, {
+      signal: ctrl.signal,
+    });
     if (!res.ok) return null;
     const data = (await res.json()) as {
       connections?: ClashConnection[] | null;
@@ -189,6 +196,8 @@ export async function fetchConnectionsSnapshot(): Promise<{
     };
   } catch {
     return null;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -247,14 +256,22 @@ export async function measureNodeHttp204Delay(
 /**
  * 查询 `auto` (urltest) 当前自动择优命中的真实节点名
  */
-export async function queryAutoWinnerNode(): Promise<string | null> {
+export async function queryAutoWinnerNode(
+  timeoutMs = 2000,
+): Promise<string | null> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const res = await clashFetch(`${CLASH_HTTP_BASE}/proxies/auto`);
+    const res = await clashFetch(`${CLASH_HTTP_BASE}/proxies/auto`, {
+      signal: ctrl.signal,
+    });
     if (!res.ok) return null;
     const data = (await res.json()) as { now?: string };
     return data.now || null;
   } catch {
     return null;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -285,6 +302,8 @@ export interface ClashStreamCallbacks {
  * - /connections 仅在打开「设置 -> 连接」时开启
  * - /logs 仅在打开「设置 -> 日志」时开启
  */
+let globalLogSeq = 1;
+
 export class ClashTelemetrySession {
   private trafficEnabled = false;
   private connEnabled = false;
@@ -298,7 +317,6 @@ export class ClashTelemetrySession {
   private connTimer: ReturnType<typeof setTimeout> | null = null;
   private logTimer: ReturnType<typeof setTimeout> | null = null;
 
-  private logSeq = 1;
   private callbacks: ClashStreamCallbacks;
 
   constructor(callbacks: ClashStreamCallbacks) {
@@ -442,7 +460,7 @@ export class ClashTelemetrySession {
           if (!parsed.payload) return;
           const time = new Date().toTimeString().slice(0, 8);
           this.callbacks.onLog({
-            id: this.logSeq++,
+            id: globalLogSeq++,
             time,
             type: parsed.type ?? "info",
             payload: parsed.payload,
