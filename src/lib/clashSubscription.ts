@@ -1,13 +1,14 @@
 import { parse as parseYaml } from "yaml";
-import type { NodeTransportConfig, ProxyNode } from "../types/proxy";
+import type { Hy2BbrProfile, NodeTransportConfig, ProxyNode } from "../types/proxy";
 import {
   certificateSha256ToHex,
   HYSTERIA2_CERT_PIN_SKIP_REASON,
   makeNodeId,
   makeStableOutboundTag,
+  normalizeBbrProfile,
   normalizeCertificateSha256,
-  normalizeHopInterval,
   normalizeMportToSingBox,
+  parseHopIntervalRange,
   type ParsedShareBatch,
   type SkippedShareLink,
 } from "./uriParser";
@@ -272,7 +273,13 @@ function convertHysteria2(
   const alpn = stringList(field(proxy, "alpn"));
   const upMbps = parseMbps(field(proxy, "up", "upmbps", "up-mbps"));
   const downMbps = parseMbps(field(proxy, "down", "downmbps", "down-mbps"));
-  const hopInterval = normalizeHopInterval(field(proxy, "hop-interval", "hop"));
+  const { hopInterval, hopIntervalMax } = parseHopIntervalRange(
+    field(proxy, "hop-interval", "hop"),
+    field(proxy, "hop-interval-max", "hop_interval_max", "hop-max", "hop_max"),
+  );
+  const bbrProfile = normalizeBbrProfile(
+    field(proxy, "bbr-profile", "bbr_profile"),
+  );
   const rawUri = buildHy2Uri({
     name,
     server: endpoint.server,
@@ -285,6 +292,8 @@ function convertHysteria2(
     certificateSha256,
     serverPorts: endpoint.serverPorts,
     hopInterval,
+    hopIntervalMax,
+    bbrProfile,
     upMbps,
     downMbps,
   });
@@ -295,6 +304,8 @@ function convertHysteria2(
         password,
         ...(endpoint.serverPorts ? { serverPorts: endpoint.serverPorts } : {}),
         ...(hopInterval ? { hopInterval } : {}),
+        ...(hopIntervalMax ? { hopIntervalMax } : {}),
+        ...(bbrProfile ? { bbrProfile } : {}),
         sni,
         ...(insecure ? { insecure: true } : {}),
         ...(alpn.length > 0 ? { alpn } : {}),
@@ -691,6 +702,8 @@ function buildHy2Uri(input: {
   certificateSha256?: string;
   serverPorts?: string[];
   hopInterval?: string;
+  hopIntervalMax?: string;
+  bbrProfile?: Hy2BbrProfile;
   upMbps?: number;
   downMbps?: number;
 }): string {
@@ -708,6 +721,8 @@ function buildHy2Uri(input: {
     ],
     ["mport", input.serverPorts ? formatServerPorts(input.serverPorts) : undefined],
     ["hop", input.hopInterval],
+    ["hop_max", input.hopIntervalMax],
+    ["bbr_profile", input.bbrProfile],
     ["upmbps", input.upMbps ? String(input.upMbps) : undefined],
     ["downmbps", input.downMbps ? String(input.downMbps) : undefined],
   ]);

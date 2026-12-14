@@ -1,4 +1,5 @@
 import type {
+  Hy2BbrProfile,
   NodeTransportConfig,
   ProxyNode,
   RoutingMode,
@@ -214,6 +215,7 @@ export interface BuildSingBoxConfigInput {
   adBlockEnabled?: boolean;
   brutalDownMbps?: number;
   brutalUpMbps?: number;
+  hy2BbrProfile?: Hy2BbrProfile;
   /** 仅 TUN 打开时生效。立刻返回占位地址，由节点解析真实 IP。 */
   fakeIpEnabled?: boolean;
   mixedPort?: number;
@@ -587,6 +589,7 @@ export function nodeToSingBoxOutbound(
   node: ProxyNode,
   defaultBrutalDownMbps = 0,
   defaultBrutalUpMbps = 0,
+  defaultHy2BbrProfile: Hy2BbrProfile = "standard",
 ): Record<string, unknown> {
   if (node.protocol === "vless" && node.vless) {
     const v = node.vless;
@@ -654,7 +657,15 @@ export function nodeToSingBoxOutbound(
 
     if (h.serverPorts && h.serverPorts.length > 0) {
       out.server_ports = h.serverPorts;
-      out.hop_interval = h.hopInterval || "30s";
+      if (h.hopInterval) {
+        out.hop_interval = h.hopInterval;
+        if (h.hopIntervalMax) {
+          out.hop_interval_max = h.hopIntervalMax;
+        }
+      } else {
+        out.hop_interval = "20s";
+        out.hop_interval_max = "45s";
+      }
     } else {
       out.server_port = node.serverPort;
     }
@@ -668,6 +679,11 @@ export function nodeToSingBoxOutbound(
     if (cc.mode === "brutal") {
       out.down_mbps = cc.downMbps;
       out.up_mbps = cc.upMbps;
+    } else {
+      const bbrProfile = h.bbrProfile ?? defaultHy2BbrProfile;
+      if (bbrProfile && bbrProfile !== "standard") {
+        out.bbr_profile = bbrProfile;
+      }
     }
 
     if (h.obfsPassword !== undefined && h.obfsPassword !== "") {
@@ -830,6 +846,7 @@ export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<strin
   const clashApiPort = input.clashApiPort ?? 9090;
   const brutalDown = input.brutalDownMbps ?? 0;
   const brutalUp = input.brutalUpMbps ?? 0;
+  const hy2BbrProfile = input.hy2BbrProfile ?? "standard";
 
   const normalizedNodes = ensureUniqueTags(
     omitUnsupportedCertPinNodes(input.nodes),
@@ -841,7 +858,7 @@ export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<strin
   const autoCandidateTags =
     routableAutoTags.length > 0 ? routableAutoTags : nodeTags;
   const nodeOutbounds = normalizedNodes.map((n) =>
-    nodeToSingBoxOutbound(n, brutalDown, brutalUp),
+    nodeToSingBoxOutbound(n, brutalDown, brutalUp, hy2BbrProfile),
   );
 
   const selectorCandidates =
@@ -881,6 +898,7 @@ export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<strin
   outbounds.push({
     type: "direct",
     tag: "direct",
+    udp_fragment: true,
   });
 
   // 入站：固定本地 Mixed 端口 + 按需动态注入 LayTun 虚拟网卡（MTU 1480 适配国内 PPPoE 1492 防分片/黑洞）

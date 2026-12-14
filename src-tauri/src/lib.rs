@@ -363,6 +363,19 @@ async fn fetch_proxy_text(
 }
 
 #[tauri::command]
+async fn fetch_proxy_probe(
+    core: tauri::State<'_, CoreManager>,
+    url: String,
+) -> Result<env_fix::ProxyProbeResponse, String> {
+    if !core.is_running() {
+        return Err("请先连接代理节点后再检测出口地区".to_string());
+    }
+    tauri::async_runtime::spawn_blocking(move || env_fix::fetch_probe_via_proxy(&url, 7890))
+        .await
+        .map_err(|e| format!("异步任务执行异常: {}", e))?
+}
+
+#[tauri::command]
 async fn get_system_env_info() -> Result<env_fix::SystemEnvInfo, String> {
     tauri::async_runtime::spawn_blocking(env_fix::get_system_env_info)
         .await
@@ -386,6 +399,27 @@ async fn set_system_languages(
     })
     .await
     .map_err(|e| format!("异步任务执行异常: {}", e))?
+}
+
+#[tauri::command]
+async fn set_system_geo_id(geo_id: u32) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || env_fix::set_windows_geo_id(geo_id))
+        .await
+        .map_err(|e| format!("异步任务执行异常: {}", e))?
+}
+
+#[tauri::command]
+async fn set_system_locale(locale_name: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || env_fix::set_windows_locale(&locale_name))
+        .await
+        .map_err(|e| format!("异步任务执行异常: {}", e))?
+}
+
+#[tauri::command]
+async fn sync_system_clock() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(env_fix::sync_windows_clock)
+        .await
+        .map_err(|e| format!("异步任务执行异常: {}", e))?
 }
 
 #[tauri::command]
@@ -469,9 +503,13 @@ pub fn run() {
             release_window_to_tray,
             fetch_raw_text,
             fetch_proxy_text,
+            fetch_proxy_probe,
             get_system_env_info,
             set_system_timezone,
             set_system_languages,
+            set_system_geo_id,
+            set_system_locale,
+            sync_system_clock,
             launch_localized_browser,
         ])
         .build(tauri::generate_context!())

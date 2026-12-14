@@ -1,10 +1,12 @@
 export type ProxyProtocol = "vless" | "hysteria2" | "shadowsocks" | "trojan" | "vmess";
 
+export type Hy2BbrProfile = "conservative" | "standard" | "aggressive";
+
 export type RoutingMode = "rule" | "global" | "direct";
 
 export type ThemeMode = "system" | "light" | "dark";
 
-export type NavTab = "dashboard" | "nodes" | "settings";
+export type NavTab = "dashboard" | "nodes" | "env" | "settings";
 
 export interface NodeTransportConfig {
   type: "ws" | "grpc" | "http" | "httpupgrade";
@@ -36,6 +38,8 @@ export interface Hysteria2Options {
   password: string;
   serverPorts?: string[]; // sing-box 冒号格式，如 ["20000:40000"]
   hopInterval?: string;
+  hopIntervalMax?: string;
+  bbrProfile?: Hy2BbrProfile;
   sni?: string;
   insecure?: boolean;
   alpn?: string[];
@@ -188,12 +192,18 @@ export interface CoreApplyResult {
 export interface SystemEnvInfo {
   windowsTimezone: string;
   languages: string[];
+  geoId?: number | null;
+  geoCountryCode?: string | null;
+  localeName?: string | null;
   detectedBrowser: string | null;
 }
 
 export interface SystemEnvBackup {
   windowsTimezone: string;
   languages: string[];
+  geoId?: number | null;
+  geoCountryCode?: string | null;
+  localeName?: string | null;
   savedAt: number;
 }
 
@@ -203,18 +213,32 @@ export interface ProxyGeoInfo {
   countryName: string;
   region?: string;
   city?: string;
+  isp?: string;
   ianaTimezone: string;
+  serverUtcMs?: number;
   provider: string;
 }
 
 export interface EnvCheckReport {
   proxyGeo: ProxyGeoInfo;
   localEnv: SystemEnvInfo;
+  effectiveIanaTimezone: string;
   targetWindowsTimezone: string | null;
   timezoneMatch: boolean;
+  targetGeoId: number | null;
+  targetCountryCode: string;
+  geoMatch: boolean;
+  recommendedLocale: string;
+  localeMatch: boolean;
   recommendedLanguage: string;
   recommendedLanguageLabel: string;
   acceptedLanguages: string[];
   localPrimaryLanguage: string;
   languageMatch: boolean;
+  clockOffsetSec: number | null;
+  clockMatch: boolean;
+  dnsLeakProtectionEnabled: boolean;
+  score: number;
+  matchedCount: number;
+  totalCount: number;
 }

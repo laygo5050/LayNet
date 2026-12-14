@@ -9,8 +9,14 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 use std::ptr::null_mut;
 #[cfg(windows)]
-use windows_sys::Win32::System::Registry::{
-    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_MULTI_SZ,
+use windows_sys::Win32::{
+    System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+        REG_MULTI_SZ, REG_SZ,
+    },
+    UI::WindowsAndMessaging::{
+        SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
+    },
 };
 
 #[cfg(windows)]
@@ -21,7 +27,24 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 pub struct SystemEnvInfo {
     pub windows_timezone: String,
     pub languages: Vec<String>,
+    pub geo_id: Option<u32>,
+    pub geo_country_code: Option<String>,
+    pub locale_name: Option<String>,
     pub detected_browser: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyProbeResponse {
+    pub body: String,
+    pub server_date: Option<String>,
+}
+
+pub fn validate_geo_id(geo_id: u32) -> Result<u32, String> {
+    if geo_id == 0 || geo_id > 65535 {
+        return Err("无效的 Windows 国家/地区 GeoID".to_string());
+    }
+    Ok(geo_id)
 }
 
 pub fn validate_windows_timezone(tz: &str) -> Result<&str, String> {
@@ -104,6 +127,36 @@ pub fn merge_browser_preferences_json(raw_json: &str, accept_languages: &str) ->
         Value::String(accept_languages.to_string()),
     );
     root.insert("intl".to_string(), Value::Object(intl_obj));
+
+    let mut webrtc_obj = root
+        .get("webrtc")
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_else(Map::new);
+    webrtc_obj.insert(
+        "ip_handling_policy".to_string(),
+        Value::String("disable_non_proxied_udp".to_string()),
+    );
+    webrtc_obj.insert("multiple_routes_enabled".to_string(), Value::Bool(false));
+    webrtc_obj.insert("nonproxied_udp_enabled".to_string(), Value::Bool(false));
+    root.insert("webrtc".to_string(), Value::Object(webrtc_obj));
+
+    let mut profile_obj = root
+        .get("profile")
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_else(Map::new);
+    let mut content_values = profile_obj
+        .get("default_content_setting_values")
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_else(Map::new);
+    content_values.insert("geolocation".to_string(), Value::from(2));
+    profile_obj.insert(
+        "default_content_setting_values".to_string(),
+        Value::Object(content_values),
+    );
+    root.insert("profile".to_string(), Value::Object(profile_obj));
 
     serde_json::to_string_pretty(&Value::Object(root)).unwrap_or_else(|_| "{}".to_string())
 }
@@ -262,13 +315,113 @@ pub fn detect_browser_binary() -> Option<(String, PathBuf)> {
     }
 }
 
+#[cfg(windows)]
+fn read_hkcu_reg_sz(subkey: &str, value_name: &str) -> Option<String> {
+    unsafe {
+        let subkey_w = to_wide(subkey);
+        let val_w = to_wide(value_name);
+        let mut hkey: HKEY = null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey_w.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+            return None;
+        }
+        let mut reg_type: u32 = 0;
+        let mut size: u32 = 0;
+        let query_rc = RegQueryValueExW(
+            hkey,
+            val_w.as_ptr(),
+            null_mut(),
+            &mut reg_type,
+            null_mut(),
+            &mut size,
+        );
+        if query_rc != 0 || size == 0 || reg_type != REG_SZ {
+            RegCloseKey(hkey);
+            return None;
+        }
+        let word_len = (size as usize).div_ceil(2);
+        let mut buf = vec![0u16; word_len + 1];
+        let read_rc = RegQueryValueExW(
+            hkey,
+            val_w.as_ptr(),
+            null_mut(),
+            &mut reg_type,
+            buf.as_mut_ptr() as *mut u8,
+            &mut size,
+        );
+        RegCloseKey(hkey);
+        if read_rc != 0 {
+            return None;
+        }
+        let actual_words = (size as usize) / 2;
+        let slice = &buf[..actual_words.min(buf.len())];
+        let nul_pos = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+        let text = String::from_utf16_lossy(&slice[..nul_pos]).trim().to_string();
+        if text.is_empty() {
+            None
+        } else {
+            Some(text)
+        }
+    }
+}
+
+#[cfg(windows)]
+fn broadcast_setting_change(section: &'static str) {
+    let _ = std::thread::spawn(move || unsafe {
+        let section_wide = to_wide(section);
+        let mut result: usize = 0;
+        SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            0,
+            section_wide.as_ptr() as isize,
+            SMTO_ABORTIFHUNG,
+            200,
+            &mut result,
+        );
+    });
+}
+
+#[cfg(not(windows))]
+fn broadcast_setting_change(_section: &'static str) {}
+
+fn read_windows_geo() -> (Option<u32>, Option<String>) {
+    #[cfg(windows)]
+    {
+        let geo_id = read_hkcu_reg_sz("Control Panel\\International\\Geo", "Nation")
+            .and_then(|s| s.parse::<u32>().ok());
+        let country_code = read_hkcu_reg_sz("Control Panel\\International\\Geo", "Name")
+            .map(|s| s.to_ascii_uppercase());
+        (geo_id, country_code)
+    }
+    #[cfg(not(windows))]
+    {
+        (Some(45), Some("CN".to_string()))
+    }
+}
+
+fn read_windows_locale() -> Option<String> {
+    #[cfg(windows)]
+    {
+        read_hkcu_reg_sz("Control Panel\\International", "LocaleName")
+    }
+    #[cfg(not(windows))]
+    {
+        Some("zh-CN".to_string())
+    }
+}
+
 pub fn get_system_env_info() -> Result<SystemEnvInfo, String> {
     let windows_timezone = read_windows_timezone()?;
     let languages = read_windows_languages()?;
+    let (geo_id, geo_country_code) = read_windows_geo();
+    let locale_name = read_windows_locale();
     let detected_browser = detect_browser_binary().map(|(name, _)| name);
     Ok(SystemEnvInfo {
         windows_timezone,
         languages,
+        geo_id,
+        geo_country_code,
+        locale_name,
         detected_browser,
     })
 }
@@ -305,6 +458,7 @@ pub fn set_windows_timezone(tz_id: &str) -> Result<(), String> {
                 format!("修改系统时区失败: {}", combined)
             });
         }
+        broadcast_setting_change("TimeZone");
         Ok(())
     }
     #[cfg(not(windows))]
@@ -412,11 +566,153 @@ pub fn set_windows_languages(languages: &[String], exact_restore: bool) -> Resul
             });
         }
 
+        broadcast_setting_change("intl");
         read_windows_languages()
     }
     #[cfg(not(windows))]
     {
         Ok(validated.into_iter().map(str::to_string).collect())
+    }
+}
+
+pub fn set_windows_geo_id(geo_id: u32) -> Result<(), String> {
+    let valid_id = validate_geo_id(geo_id)?;
+    #[cfg(windows)]
+    {
+        let script = format!(
+            "$ErrorActionPreference = 'Stop'; Set-WinHomeLocation -GeoId {}",
+            valid_id
+        );
+        let out = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                &script,
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("执行国家/地区修改脚本失败: {}", e))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if err.is_empty() {
+                "修改 Windows 国家/地区失败".to_string()
+            } else {
+                format!("修改 Windows 国家/地区失败: {}", err)
+            });
+        }
+        broadcast_setting_change("intl");
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = valid_id;
+        Ok(())
+    }
+}
+
+pub fn set_windows_locale(locale_name: &str) -> Result<(), String> {
+    let validated = validate_language_tag(locale_name)?;
+    #[cfg(windows)]
+    {
+        let script = format!(
+            "$ErrorActionPreference = 'Stop'; Set-Culture '{}'",
+            validated
+        );
+        let out = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                &script,
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("执行区域格式修改脚本失败: {}", e))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if err.is_empty() {
+                "修改 Windows 区域格式失败".to_string()
+            } else {
+                format!("修改 Windows 区域格式失败: {}", err)
+            });
+        }
+        broadcast_setting_change("intl");
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = validated;
+        Ok(())
+    }
+}
+
+pub fn sync_windows_clock() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let run_resync = || {
+            Command::new("w32tm.exe")
+                .args(["/resync", "/force"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+        };
+
+        let mut out = run_resync().map_err(|e| format!("调用时间同步服务失败: {}", e))?;
+        let combine_output = |o: &std::process::Output| {
+            let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            [stderr, stdout]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+
+        if !out.status.success() {
+            let combined = combine_output(&out);
+            let lower = combined.to_ascii_lowercase();
+            if lower.contains("not been started")
+                || combined.contains("未启动")
+                || combined.contains("1062")
+            {
+                let _ = Command::new("net.exe")
+                    .args(["start", "w32time"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output();
+                out = run_resync().map_err(|e| format!("重试时间同步失败: {}", e))?;
+            }
+        }
+
+        if !out.status.success() {
+            let combined = combine_output(&out);
+            let lower = combined.to_ascii_lowercase();
+            if lower.contains("denied")
+                || lower.contains("privilege")
+                || lower.contains("access")
+                || lower.contains("0x80070005")
+                || combined.contains("拒绝")
+                || combined.contains("权限")
+            {
+                return Err(
+                    "同步系统时钟需要管理员权限（请在设置页或右侧盾牌点击「获取权限」提权后重试）"
+                        .to_string(),
+                );
+            }
+            return Err(if combined.is_empty() {
+                format!("同步系统时钟失败（退出码 {:?}）", out.status.code())
+            } else {
+                format!("同步系统时钟失败: {}", combined)
+            });
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(())
     }
 }
 
@@ -458,6 +754,7 @@ pub fn launch_localized_browser(
     let mut cmd = Command::new(&exe_path);
     cmd.arg(format!("--user-data-dir={}", profile_dir.display()))
         .arg(format!("--lang={}", valid_lang))
+        .arg("--force-webrtc-ip-handling-policy=disable_non_proxied_udp")
         .arg("--no-first-run")
         .arg("--no-default-browser-check");
     if let Some(port) = proxy_port {
@@ -473,7 +770,33 @@ pub fn launch_localized_browser(
     Ok(browser_name)
 }
 
-pub fn fetch_text_via_proxy(url: &str, port: u16) -> Result<String, String> {
+pub fn extract_last_http_header(header_dump: &str, target_name: &str) -> Option<String> {
+    let normalized = header_dump.replace("\r\n", "\n");
+    let mut found = None;
+    for block in normalized.split("\n\n") {
+        let mut is_http = false;
+        let mut block_value = None;
+        for line in block.lines() {
+            if line.starts_with("HTTP/") {
+                is_http = true;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                if name.trim().eq_ignore_ascii_case(target_name) {
+                    let trimmed = value.trim();
+                    if !trimmed.is_empty() {
+                        block_value = Some(trimmed.to_string());
+                    }
+                }
+            }
+        }
+        if is_http {
+            found = block_value;
+        }
+    }
+    found
+}
+
+pub fn fetch_probe_via_proxy(url: &str, port: u16) -> Result<ProxyProbeResponse, String> {
     let trimmed = url.trim();
     let lower = trimmed.to_ascii_lowercase();
     if !lower.starts_with("http://") && !lower.starts_with("https://") {
@@ -482,6 +805,15 @@ pub fn fetch_text_via_proxy(url: &str, port: u16) -> Result<String, String> {
 
     #[cfg(windows)]
     {
+        let header_path = std::env::temp_dir().join(format!(
+            "laynet-env-probe-{}-{}.txt",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let header_arg = header_path.to_string_lossy().to_string();
         let proxy_arg = format!("http://127.0.0.1:{}", port);
         let out = Command::new("curl.exe")
             .args([
@@ -494,14 +826,19 @@ pub fn fetch_text_via_proxy(url: &str, port: u16) -> Result<String, String> {
                 "10",
                 "-A",
                 "LayNet/0.1",
+                "-D",
+                &header_arg,
                 "-x",
                 &proxy_arg,
                 "--",
                 trimmed,
             ])
             .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map_err(|e| format!("调用代理探测请求失败: {}", e))?;
+            .output();
+        let header_dump = fs::read_to_string(&header_path).unwrap_or_default();
+        let _ = fs::remove_file(&header_path);
+
+        let out = out.map_err(|e| format!("调用代理探测请求失败: {}", e))?;
 
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -511,7 +848,10 @@ pub fn fetch_text_via_proxy(url: &str, port: u16) -> Result<String, String> {
                 err
             });
         }
-        Ok(String::from_utf8_lossy(&out.stdout).to_string())
+        Ok(ProxyProbeResponse {
+            body: String::from_utf8_lossy(&out.stdout).to_string(),
+            server_date: extract_last_http_header(&header_dump, "date"),
+        })
     }
 
     #[cfg(not(windows))]
@@ -519,6 +859,10 @@ pub fn fetch_text_via_proxy(url: &str, port: u16) -> Result<String, String> {
         let _ = (trimmed, port);
         Err("当前平台未启用原生代理探测".to_string())
     }
+}
+
+pub fn fetch_text_via_proxy(url: &str, port: u16) -> Result<String, String> {
+    fetch_probe_via_proxy(url, port).map(|res| res.body)
 }
 
 #[cfg(test)]
@@ -562,18 +906,59 @@ mod tests {
 
     #[test]
     fn merges_browser_preferences_preserving_existing_keys() {
-        let existing = r#"{"browser":{"show_home_button":true},"intl":{"custom_flag":42}}"#;
+        let existing = r#"{"browser":{"show_home_button":true},"intl":{"custom_flag":42},"webrtc":{"custom_flag":"keep"},"profile":{"default_content_setting_values":{"cookies":1}}}"#;
         let updated = merge_browser_preferences_json(existing, "en-US,en");
         let parsed: Value = serde_json::from_str(&updated).unwrap();
         assert_eq!(parsed["browser"]["show_home_button"], true);
         assert_eq!(parsed["intl"]["custom_flag"], 42);
         assert_eq!(parsed["intl"]["accept_languages"], "en-US,en");
         assert_eq!(parsed["intl"]["selected_languages"], "en-US,en");
+        assert_eq!(parsed["webrtc"]["custom_flag"], "keep");
+        assert_eq!(
+            parsed["webrtc"]["ip_handling_policy"],
+            "disable_non_proxied_udp"
+        );
+        assert_eq!(parsed["webrtc"]["multiple_routes_enabled"], false);
+        assert_eq!(parsed["webrtc"]["nonproxied_udp_enabled"], false);
+        assert_eq!(
+            parsed["profile"]["default_content_setting_values"]["cookies"],
+            1
+        );
+        assert_eq!(
+            parsed["profile"]["default_content_setting_values"]["geolocation"],
+            2
+        );
 
         let fresh = merge_browser_preferences_json("not json", "ja-JP,ja");
         let parsed_fresh: Value = serde_json::from_str(&fresh).unwrap();
         assert_eq!(parsed_fresh["intl"]["accept_languages"], "ja-JP,ja");
         assert_eq!(parsed_fresh["intl"]["selected_languages"], "ja-JP,ja");
+        assert_eq!(
+            parsed_fresh["webrtc"]["ip_handling_policy"],
+            "disable_non_proxied_udp"
+        );
+        assert_eq!(
+            parsed_fresh["profile"]["default_content_setting_values"]["geolocation"],
+            2
+        );
+    }
+
+    #[test]
+    fn validates_geo_id_bounds() {
+        assert_eq!(validate_geo_id(244).unwrap(), 244);
+        assert_eq!(validate_geo_id(45).unwrap(), 45);
+        assert!(validate_geo_id(0).is_err());
+        assert!(validate_geo_id(65536).is_err());
+    }
+
+    #[test]
+    fn extracts_final_http_header_across_redirects() {
+        let dump = "HTTP/1.1 302 Found\r\nDate: Thu, 10 Dec 2026 00:00:00 GMT\r\n\r\nHTTP/1.1 200 OK\r\ndate: Fri, 11 Dec 2026 08:03:23 GMT\r\n\r\n";
+        assert_eq!(
+            extract_last_http_header(dump, "Date").as_deref(),
+            Some("Fri, 11 Dec 2026 08:03:23 GMT")
+        );
+        assert_eq!(extract_last_http_header("HTTP/1.1 200 OK\r\n\r\n", "Date"), None);
     }
 
     #[test]

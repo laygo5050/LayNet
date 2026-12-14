@@ -23,7 +23,6 @@ import { getNodeDisplayMap, resolveNodeDisplayName } from "../lib/uriParser";
 import { useAppStore } from "../store/useAppStore";
 import { useTelemetryStore } from "../store/useTelemetryStore";
 import type { RoutingMode } from "../types/proxy";
-import { EnvCheckModal } from "./EnvCheckModal";
 
 /**
  * 极简圆滑 SVG 实时速率曲线图（零第三方图表依赖）
@@ -103,7 +102,6 @@ export function DashboardView() {
   const connCount = useTelemetryStore((s) => s.connections.length);
 
   const [showRulesModal, setShowRulesModal] = useState(false);
-  const [showEnvModal, setShowEnvModal] = useState(false);
 
   const proxyRuleCount = useMemo(
     () => countCustomRules(parseCustomRuleLines(forceProxyText)),
@@ -571,7 +569,7 @@ export function DashboardView() {
 
         <button
           type="button"
-          onClick={() => setShowEnvModal(true)}
+          onClick={() => setActiveTab("env")}
           className="col-span-5 flex items-center justify-between rounded-full bg-white px-4 py-2.5 shadow-[0_2px_12px_rgba(15,23,42,0.02)] ring-1 ring-black/[0.04] transition hover:ring-black/[0.09] active:scale-[0.995] dark:bg-[#14171F] dark:ring-white/[0.06] dark:hover:ring-white/[0.12] cursor-pointer"
         >
           <div className="flex min-w-0 items-center gap-2.5">
@@ -587,7 +585,7 @@ export function DashboardView() {
               </span>
             ) : (
               <span className="truncate text-[11px] text-slate-400">
-                时区 / 语言
+                全项检测与对齐
               </span>
             )}
           </div>
@@ -595,11 +593,6 @@ export function DashboardView() {
           <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-400" />
         </button>
       </div>
-
-      <EnvCheckModal
-        open={showEnvModal}
-        onClose={() => setShowEnvModal(false)}
-      />
 
       {/* 按需弹出的圆角自定义分流编辑窗 */}
       {showRulesModal && (

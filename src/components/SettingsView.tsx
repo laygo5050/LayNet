@@ -11,7 +11,7 @@ import { extractProcessName, formatBytes } from "../lib/formatters";
 import { getNodeDisplayMap, resolveNodeDisplayName } from "../lib/uriParser";
 import { useAppStore } from "../store/useAppStore";
 import { useTelemetryStore } from "../store/useTelemetryStore";
-import type { ClashConnection } from "../types/proxy";
+import type { ClashConnection, Hy2BbrProfile } from "../types/proxy";
 
 function isRejectedConnection(conn: ClashConnection): boolean {
   const lowerChains = conn.chains.map((c) => c.toLowerCase());
@@ -24,17 +24,30 @@ function isRejectedConnection(conn: ClashConnection): boolean {
   );
 }
 
-const BRUTAL_PRESETS = [
+const BRUTAL_PRESETS: readonly {
+  label: string;
+  down: number;
+  up: number;
+  bbrProfile?: Hy2BbrProfile;
+  title: string;
+}[] = [
   {
     label: "BBR",
     down: 0,
     up: 0,
-    title: "BBR 自适应拥塞控制（推荐默认）：自动适配物理带宽，不抢占光猫上行队列",
+    bbrProfile: "standard",
+    title: "BBR 标准自适应拥塞控制：温和适配物理带宽，不抢占本地上行队列",
   },
-  { label: "200M", down: 200, up: 30, title: "Brutal ↓200 / ↑30 Mbps（适配 200M~300M 家宽）" },
+  {
+    label: "BBR+",
+    down: 0,
+    up: 0,
+    bbrProfile: "aggressive",
+    title: "BBR 激进拥塞控制（推荐跨国高延迟线路）：更快探测带宽并抗晚高峰丢包",
+  },
+  { label: "100M", down: 100, up: 50, title: "Brutal ↓100 / ↑50 Mbps（适配百兆端口 VPS）" },
   { label: "500M", down: 500, up: 50, title: "Brutal ↓500 / ↑50 Mbps（适配 500M~1000M 家宽）" },
-  { label: "1000M", down: 1000, up: 100, title: "Brutal ↓1000 / ↑100 Mbps（适配千兆对称/专线）" },
-] as const;
+];
 
 export function SettingsView() {
   const connected = useAppStore((s) => s.connected);
@@ -54,6 +67,7 @@ export function SettingsView() {
   const setAdBlockEnabled = useAppStore((s) => s.setAdBlockEnabled);
   const brutalDownMbps = useAppStore((s) => s.brutalDownMbps);
   const brutalUpMbps = useAppStore((s) => s.brutalUpMbps);
+  const hy2BbrProfile = useAppStore((s) => s.hy2BbrProfile);
   const setBrutalBandwidth = useAppStore((s) => s.setBrutalBandwidth);
   const [customOpen, setCustomOpen] = useState(false);
   const [draftDown, setDraftDown] = useState("");
@@ -61,7 +75,10 @@ export function SettingsView() {
   const activePreset =
     BRUTAL_PRESETS.find((p) =>
       p.down === 0
-        ? brutalDownMbps <= 0 || brutalUpMbps <= 0
+        ? (brutalDownMbps <= 0 || brutalUpMbps <= 0) &&
+          (p.bbrProfile === "aggressive"
+            ? hy2BbrProfile === "aggressive"
+            : hy2BbrProfile !== "aggressive")
         : p.down === brutalDownMbps && p.up === brutalUpMbps,
     )?.label ?? null;
 
@@ -305,7 +322,7 @@ export function SettingsView() {
                 title={opt.title}
                 onClick={() => {
                   setCustomOpen(false);
-                  void setBrutalBandwidth(opt.down, opt.up);
+                  void setBrutalBandwidth(opt.down, opt.up, opt.bbrProfile);
                 }}
                 className={`rounded-full px-3 py-0.5 text-[11px] font-semibold transition cursor-pointer ${
                   !customOpen && activePreset === opt.label

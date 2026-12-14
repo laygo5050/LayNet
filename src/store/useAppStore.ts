@@ -52,6 +52,7 @@ import {
   makeNodeId,
   makeStableOutboundTag,
   matchSubscriptionNodeIds,
+  normalizeBbrProfile,
   normalizeMportToSingBox,
   omitUnsupportedCertPinNodes,
   parseShareBatch,
@@ -67,6 +68,7 @@ import type {
   CoreApplyRequest,
   CoreApplyResult,
   CoreLogEntry,
+  Hy2BbrProfile,
   LaunchContext,
   NavTab,
   ProxyNode,
@@ -105,6 +107,8 @@ export interface PersistedAppState {
   brutalDownMbps: number;
   /** 未声明带宽的 HY2 节点使用的默认上行 Mbps；0 = BBR */
   brutalUpMbps: number;
+  /** 未声明配置的 HY2 节点在 BBR 模式下的拥塞控制档位 */
+  hy2BbrProfile: Hy2BbrProfile;
   autoRestoreConnect: boolean;
   autoRefreshSubs: boolean;
   lastConnected: boolean;
@@ -135,6 +139,7 @@ const PERSISTED_KEYS: (keyof PersistedAppState)[] = [
   "terminalShell",
   "brutalDownMbps",
   "brutalUpMbps",
+  "hy2BbrProfile",
   "autoRestoreConnect",
   "autoRefreshSubs",
   "lastConnected",
@@ -161,6 +166,7 @@ interface EffectiveRuntimeSnapshot {
   adBlockEnabled: boolean;
   brutalDownMbps: number;
   brutalUpMbps: number;
+  hy2BbrProfile: Hy2BbrProfile;
 }
 
 export interface TelemetrySessionLike {
@@ -317,8 +323,12 @@ export interface AppState extends PersistedAppState {
   testAllNodesDelay: () => Promise<void>;
 
   toggleAutostart: () => Promise<void>;
-  /** 设置未声明带宽的 HY2 节点的默认带宽；任一为 0 即走 BBR */
-  setBrutalBandwidth: (downMbps: number, upMbps: number) => Promise<void>;
+  /** 设置未声明带宽的 HY2 节点的默认带宽与 BBR 档位；任一为 0 即走 BBR */
+  setBrutalBandwidth: (
+    downMbps: number,
+    upMbps: number,
+    bbrProfile?: Hy2BbrProfile,
+  ) => Promise<void>;
   setDnsLeakProtection: (val: boolean) => Promise<void>;
   setFakeIpEnabled: (val: boolean) => Promise<void>;
   refreshStaleSubscriptions: () => Promise<void>;
@@ -509,6 +519,10 @@ export function migratePersistedState(
     // 旧版本只存下行档位，上行由档位推导
     migrated.brutalUpMbps = legacyBrutalUpFor(sanitizeMbps(raw.brutalDownMbps));
   }
+  const migratedBbr = normalizeBbrProfile(raw.hy2BbrProfile);
+  if (migratedBbr) {
+    migrated.hy2BbrProfile = migratedBbr;
+  }
   if (typeof raw.autoRestoreConnect === "boolean") {
     migrated.autoRestoreConnect = raw.autoRestoreConnect;
   }
@@ -532,9 +546,32 @@ export function migratePersistedState(
         )
       : [];
     if (tz && langs.length > 0) {
+      const geoId =
+        typeof b.geoId === "number" &&
+        Number.isInteger(b.geoId) &&
+        b.geoId > 0
+          ? b.geoId
+          : b.geoId === null
+            ? null
+            : undefined;
+      const geoCountryCode =
+        typeof b.geoCountryCode === "string" && b.geoCountryCode.trim()
+          ? b.geoCountryCode.trim().toUpperCase()
+          : b.geoCountryCode === null
+            ? null
+            : undefined;
+      const localeName =
+        typeof b.localeName === "string" && b.localeName.trim()
+          ? b.localeName.trim()
+          : b.localeName === null
+            ? null
+            : undefined;
       migrated.systemEnvBackup = {
         windowsTimezone: tz,
         languages: langs,
+        ...(geoId !== undefined ? { geoId } : {}),
+        ...(geoCountryCode !== undefined ? { geoCountryCode } : {}),
+        ...(localeName !== undefined ? { localeName } : {}),
         savedAt:
           typeof b.savedAt === "number" && Number.isFinite(b.savedAt)
             ? b.savedAt
@@ -601,6 +638,7 @@ export function extractPersistedAppState(state: AppState): PersistedAppState {
     terminalShell: state.terminalShell,
     brutalDownMbps: state.brutalDownMbps,
     brutalUpMbps: state.brutalUpMbps,
+    hy2BbrProfile: state.hy2BbrProfile,
     autoRestoreConnect: state.autoRestoreConnect,
     autoRefreshSubs: state.autoRefreshSubs,
     lastConnected: state.lastConnected,
@@ -657,6 +695,7 @@ function captureEffectiveSnapshot(state: AppState): EffectiveRuntimeSnapshot {
     adBlockEnabled: state.adBlockEnabled,
     brutalDownMbps: state.brutalDownMbps,
     brutalUpMbps: state.brutalUpMbps,
+    hy2BbrProfile: state.hy2BbrProfile,
   };
 }
 
@@ -1072,6 +1111,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
         : "auto";
       const brutalDown = state.brutalDownMbps ?? 0;
       const brutalUp = state.brutalUpMbps ?? legacyBrutalUpFor(brutalDown);
+      const hy2BbrProfile = state.hy2BbrProfile ?? "aggressive";
       let clashApiSecret = state.clashApiSecret;
       if (!isValidClashApiSecret(clashApiSecret)) {
         clashApiSecret = generateClashApiSecret();
@@ -1091,6 +1131,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
         adBlockEnabled: state.adBlockEnabled,
         brutalDownMbps: brutalDown,
         brutalUpMbps: brutalUp,
+        hy2BbrProfile,
         clashApiSecret,
         clashApiAllowedOrigins: clashApiAllowedOrigins(),
       });
@@ -1134,6 +1175,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
         adBlockEnabled: snap.adBlockEnabled,
         brutalDownMbps: snap.brutalDownMbps,
         brutalUpMbps: snap.brutalUpMbps,
+        hy2BbrProfile: snap.hy2BbrProfile,
         ...(includeRulesText
           ? {
               forceProxyText: snap.forceProxyText,
@@ -1400,6 +1442,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
       terminalShell: "powershell",
       brutalDownMbps: 0,
       brutalUpMbps: 0,
+      hy2BbrProfile: "aggressive",
       autoRestoreConnect: true,
       autoRefreshSubs: true,
       lastConnected: false,
@@ -2649,13 +2692,15 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
         }
       },
 
-      setBrutalBandwidth: async (downMbps, upMbps) => {
+      setBrutalBandwidth: async (downMbps, upMbps, bbrProfile) => {
         const down = sanitizeMbps(downMbps);
         const up = sanitizeMbps(upMbps);
         const useBbr = down <= 0 || up <= 0;
+        const nextBbr = bbrProfile ?? get().hy2BbrProfile;
         set({
           brutalDownMbps: useBbr ? 0 : down,
           brutalUpMbps: useBbr ? 0 : up,
+          hy2BbrProfile: nextBbr,
         });
         if (get().connected) {
           const status = await get().reloadCoreConfig(true);
@@ -2663,7 +2708,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
             get().pushToast(
               "success",
               useBbr
-                ? "未声明带宽的 HY2 节点改用 BBR（链接自带带宽的节点不受影响）"
+                ? `未声明带宽的 HY2 节点改用 ${nextBbr === "aggressive" ? "BBR+ 激进模式" : "BBR 标准模式"}`
                 : `未声明带宽的 HY2 节点默认 Brutal ↓${down} / ↑${up} Mbps`,
             );
           }

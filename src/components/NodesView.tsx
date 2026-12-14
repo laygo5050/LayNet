@@ -98,6 +98,7 @@ export function NodesView() {
   const pushToast = useAppStore((s) => s.pushToast);
   const brutalDownMbps = useAppStore((s) => s.brutalDownMbps);
   const brutalUpMbps = useAppStore((s) => s.brutalUpMbps);
+  const hy2BbrProfile = useAppStore((s) => s.hy2BbrProfile);
 
   const [showSubDrawer, setShowSubDrawer] = useState(false);
   const [showManualModal, setShowManualModal] = useState(false);
@@ -528,6 +529,7 @@ export function NodesView() {
                       {node.hysteria2?.serverPorts?.length
                         ? ` · 跳跃`
                         : ""}
+                      {node.hysteria2?.certificateSha256 ? ` · 锁证` : ""}
                       {node.protocol === "hysteria2" &&
                         (() => {
                           const cc = resolveHy2CongestionControl(
@@ -535,18 +537,30 @@ export function NodesView() {
                             brutalDownMbps,
                             brutalUpMbps,
                           );
-                          return cc.mode === "brutal" ? (
+                          if (cc.mode === "brutal") {
+                            return (
+                              <span
+                                title={
+                                  cc.source === "node"
+                                    ? "Brutal 拥塞控制，带宽来自节点链接"
+                                    : "Brutal 拥塞控制，带宽来自设置页「HY2 默认带宽」"
+                                }
+                              >
+                                {` · ↓${cc.downMbps}/↑${cc.upMbps}M`}
+                              </span>
+                            );
+                          }
+                          const effBbr = node.hysteria2?.bbrProfile ?? hy2BbrProfile;
+                          return (
                             <span
                               title={
-                                cc.source === "node"
-                                  ? "Brutal 拥塞控制，带宽来自节点链接"
-                                  : "Brutal 拥塞控制，带宽来自设置页「HY2 默认带宽」"
+                                effBbr === "aggressive"
+                                  ? "BBR 激进自适应拥塞控制"
+                                  : "BBR 自适应拥塞控制"
                               }
                             >
-                              {` · ↓${cc.downMbps}/↑${cc.upMbps}M`}
+                              {effBbr === "aggressive" ? " · BBR+" : " · BBR"}
                             </span>
-                          ) : (
-                            <span title="BBR 自适应拥塞控制">{" · BBR"}</span>
                           );
                         })()}
                     </div>

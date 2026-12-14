@@ -1,5 +1,6 @@
 import { tryParseClashSubscription } from "./clashSubscription";
 import type {
+  Hy2BbrProfile,
   NodeTransportConfig,
   ProxyNode,
 } from "../types/proxy";
@@ -102,6 +103,47 @@ export function normalizeHopInterval(value: unknown): string | undefined {
   }
   if (/^\d+(\.\d+)?(ms|s|m|h)$/.test(compact)) return compact;
   return undefined;
+}
+
+const VALID_BBR_PROFILES = new Set<Hy2BbrProfile>([
+  "conservative",
+  "standard",
+  "aggressive",
+]);
+
+export function normalizeBbrProfile(value: unknown): Hy2BbrProfile | undefined {
+  if (typeof value !== "string") return undefined;
+  const normalized = value.trim().toLowerCase() as Hy2BbrProfile;
+  return VALID_BBR_PROFILES.has(normalized) ? normalized : undefined;
+}
+
+/**
+ * 解析 Hysteria2 端口跳跃间隔区间（支持 `hop=20s-45s`、`hop=20-45` 或 `hop=20s&hop_max=45s`）。
+ */
+export function parseHopIntervalRange(
+  hopRaw: unknown,
+  hopMaxRaw?: unknown,
+): { hopInterval?: string; hopIntervalMax?: string } {
+  if (typeof hopRaw === "string") {
+    const compact = hopRaw.trim().replace(/\s+/g, "");
+    const rangeMatch = compact.match(
+      /^(\d+(?:\.\d+)?(?:ms|s|m|h)?)-(\d+(?:\.\d+)?(?:ms|s|m|h)?)$/,
+    );
+    if (rangeMatch) {
+      const hopInterval = normalizeHopInterval(rangeMatch[1]);
+      const hopIntervalMax = normalizeHopInterval(rangeMatch[2]);
+      return {
+        ...(hopInterval ? { hopInterval } : {}),
+        ...(hopInterval && hopIntervalMax ? { hopIntervalMax } : {}),
+      };
+    }
+  }
+  const hopInterval = normalizeHopInterval(hopRaw);
+  const hopIntervalMax = hopInterval ? normalizeHopInterval(hopMaxRaw) : undefined;
+  return {
+    ...(hopInterval ? { hopInterval } : {}),
+    ...(hopIntervalMax ? { hopIntervalMax } : {}),
+  };
 }
 
 interface ParsedTransportResult {
@@ -568,8 +610,15 @@ function parseHysteria2Uri(uri: string): ProxyNode | null {
   const downRaw = Number(params.get("downmbps") || params.get("down") || "");
   const upMbps = Number.isFinite(upRaw) && upRaw > 0 ? upRaw : undefined;
   const downMbps = Number.isFinite(downRaw) && downRaw > 0 ? downRaw : undefined;
-  const hopInterval = normalizeHopInterval(
+  const { hopInterval, hopIntervalMax } = parseHopIntervalRange(
     params.get("hop") || params.get("hop-interval") || "",
+    params.get("hop_max") ||
+      params.get("hop-interval-max") ||
+      params.get("hop_interval_max") ||
+      "",
+  );
+  const bbrProfile = normalizeBbrProfile(
+    params.get("bbr_profile") || params.get("bbr-profile") || "",
   );
 
   const name = remark || `HY2 ${host}:${port}`;
@@ -586,6 +635,8 @@ function parseHysteria2Uri(uri: string): ProxyNode | null {
       password,
       serverPorts: serverPorts && serverPorts.length > 0 ? serverPorts : undefined,
       ...(hopInterval ? { hopInterval } : {}),
+      ...(hopIntervalMax ? { hopIntervalMax } : {}),
+      ...(bbrProfile ? { bbrProfile } : {}),
       sni,
       insecure: insecure || undefined,
       alpn,
@@ -1083,6 +1134,8 @@ export function getNodeConnectionKey(node: ProxyNode): string {
       password: node.hysteria2.password,
       serverPorts: node.hysteria2.serverPorts ?? [],
       hopInterval: node.hysteria2.hopInterval ?? "",
+      hopIntervalMax: node.hysteria2.hopIntervalMax ?? "",
+      bbrProfile: node.hysteria2.bbrProfile ?? "",
       sni: node.hysteria2.sni ?? "",
       insecure: Boolean(node.hysteria2.insecure),
       alpn: node.hysteria2.alpn ?? [],

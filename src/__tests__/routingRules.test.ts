@@ -14,6 +14,7 @@ import {
   buildProcessPathRegexes,
   buildSingBoxConfig,
   countCustomRules,
+  nodeToSingBoxOutbound,
   parseCustomRuleLines,
 } from "../lib/configBuilder";
 import { parseSingleShareUri } from "../lib/uriParser";
@@ -582,6 +583,7 @@ test("laynet-core check passes with zero errors and warnings for generated Syste
               aiSuiteProxyEnabled,
               dnsLeakProtection,
               adBlockEnabled,
+              hy2BbrProfile: "aggressive",
             });
             const cfgPath = path.join(
               tmpDir,
@@ -857,4 +859,47 @@ test("connectCore, reloadCoreConfig, selectOutbound, and setRoutingMode keep sel
   } finally {
     app.dispose();
   }
+});
+
+test("Hysteria2 supports randomized hop intervals and sing-box 1.15 bbr_profile only in BBR mode", () => {
+  const defaultHopNode = parseSingleShareUri(
+    "hysteria2://secret@hy2.example:443/?sni=www.bing.com&mport=20000-40000#HY2-Default",
+  );
+  const rangeHopNode = parseSingleShareUri(
+    "hy2://secret@hy2.example:443/?sni=www.bing.com&mport=20000-50000&hop=20s-45s&bbr_profile=aggressive#HY2-Range",
+  );
+  const splitHopBrutalNode = parseSingleShareUri(
+    "hy2://secret@hy2.example:443/?sni=www.bing.com&mport=20000-40000&hop=15s&hop_max=40s&downmbps=100&upmbps=50&bbr_profile=aggressive#HY2-Brutal",
+  );
+  assert.ok(defaultHopNode && rangeHopNode && splitHopBrutalNode);
+
+  assert.equal(rangeHopNode.hysteria2?.hopInterval, "20s");
+  assert.equal(rangeHopNode.hysteria2?.hopIntervalMax, "45s");
+  assert.equal(rangeHopNode.hysteria2?.bbrProfile, "aggressive");
+
+  assert.equal(splitHopBrutalNode.hysteria2?.hopInterval, "15s");
+  assert.equal(splitHopBrutalNode.hysteria2?.hopIntervalMax, "40s");
+
+  const defaultOut = nodeToSingBoxOutbound(defaultHopNode, 0, 0, "aggressive");
+  assert.equal(defaultOut.hop_interval, "20s");
+  assert.equal(defaultOut.hop_interval_max, "45s");
+  assert.equal(defaultOut.bbr_profile, "aggressive");
+
+  const standardOut = nodeToSingBoxOutbound(defaultHopNode, 0, 0, "standard");
+  assert.equal("bbr_profile" in standardOut, false);
+
+  const rangeOut = nodeToSingBoxOutbound(rangeHopNode, 100, 50, "standard");
+  assert.equal(rangeOut.hop_interval, "20s");
+  assert.equal(rangeOut.hop_interval_max, "45s");
+  // Node has no down/up, so global Brutal applies and bbr_profile must be omitted
+  assert.equal(rangeOut.down_mbps, 100);
+  assert.equal(rangeOut.up_mbps, 50);
+  assert.equal("bbr_profile" in rangeOut, false);
+
+  const brutalOut = nodeToSingBoxOutbound(splitHopBrutalNode, 0, 0, "aggressive");
+  assert.equal(brutalOut.hop_interval, "15s");
+  assert.equal(brutalOut.hop_interval_max, "40s");
+  assert.equal(brutalOut.down_mbps, 100);
+  assert.equal(brutalOut.up_mbps, 50);
+  assert.equal("bbr_profile" in brutalOut, false);
 });

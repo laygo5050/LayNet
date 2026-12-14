@@ -1,6 +1,7 @@
 import { useEffect } from "react";
 import "./App.css";
 import { DashboardView } from "./components/DashboardView";
+import { EnvView } from "./components/EnvView";
 import { NodesView } from "./components/NodesView";
 import { SettingsView } from "./components/SettingsView";
 import { Sidebar } from "./components/Sidebar";
@@ -58,6 +59,7 @@ export default function App() {
       <main className="min-w-0 flex-1 overflow-hidden">
         {activeTab === "dashboard" && <DashboardView />}
         {activeTab === "nodes" && <NodesView />}
+        {activeTab === "env" && <EnvView />}
         {activeTab === "settings" && <SettingsView />}
       </main>
 

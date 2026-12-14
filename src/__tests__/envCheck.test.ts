@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  createSystemEnvBackup,
   evaluateEnvConsistency,
+  getCountryTimezoneChoices,
   normalizeLanguageTag,
   parseGeoProviderResponse,
   probeProxyGeo,
+  resolveCountryEnvProfile,
   resolveWindowsTimezoneForIana,
 } from "../lib/envCheck";
 import { migratePersistedState } from "../store/useAppStore";
@@ -18,7 +21,7 @@ test("normalizeLanguageTag normalizes Windows script subtags and standard BCP-47
   assert.equal(normalizeLanguageTag("JA-jp"), "ja-JP");
 });
 
-test("parseGeoProviderResponse handles ipwho.is, ipapi.co, ipinfo.io and rejects malformed payloads", () => {
+test("parseGeoProviderResponse handles ipwho.is, ipapi.co, ipinfo.io with ISP and rejects malformed payloads", () => {
   const ipwho = parseGeoProviderResponse(
     "ipwho.is",
     JSON.stringify({
@@ -28,6 +31,7 @@ test("parseGeoProviderResponse handles ipwho.is, ipapi.co, ipinfo.io and rejects
       country_code: "us",
       region: "California",
       city: "Los Angeles",
+      connection: { isp: "Wave Broadband" },
       timezone: { id: "America/Los_Angeles" },
     }),
   );
@@ -37,6 +41,7 @@ test("parseGeoProviderResponse handles ipwho.is, ipapi.co, ipinfo.io and rejects
     countryName: "United States",
     region: "California",
     city: "Los Angeles",
+    isp: "Wave Broadband",
     ianaTimezone: "America/Los_Angeles",
     provider: "ipwho.is",
   });
@@ -54,11 +59,13 @@ test("parseGeoProviderResponse handles ipwho.is, ipapi.co, ipinfo.io and rejects
       country_name: "Japan",
       region: "Tokyo",
       city: "Tokyo",
+      org: "AS2516 KDDI",
       timezone: "Asia/Tokyo",
     }),
   );
   assert.equal(ipapi?.countryCode, "JP");
   assert.equal(ipapi?.ianaTimezone, "Asia/Tokyo");
+  assert.equal(ipapi?.isp, "AS2516 KDDI");
   assert.equal(ipapi?.provider, "ipapi.co");
 
   const ipinfo = parseGeoProviderResponse(
@@ -68,17 +75,19 @@ test("parseGeoProviderResponse handles ipwho.is, ipapi.co, ipinfo.io and rejects
       country: "SG",
       region: "Singapore",
       city: "Singapore",
+      org: "AS15169 Google LLC",
       timezone: "Asia/Singapore",
     }),
   );
   assert.equal(ipinfo?.countryCode, "SG");
   assert.equal(ipinfo?.ianaTimezone, "Asia/Singapore");
+  assert.equal(ipinfo?.isp, "AS15169 Google LLC");
   assert.equal(ipinfo?.provider, "ipinfo.io");
 
   assert.equal(parseGeoProviderResponse("ipinfo.io", "not-json"), null);
 });
 
-test("probeProxyGeo falls back to secondary providers when primary fails", async () => {
+test("probeProxyGeo falls back to secondary providers and parses serverDate into serverUtcMs", async () => {
   const calls: string[] = [];
   const result = await probeProxyGeo(async (url) => {
     calls.push(url);
@@ -86,99 +95,158 @@ test("probeProxyGeo falls back to secondary providers when primary fails", async
       throw new Error("rate limited");
     }
     if (url.includes("ipapi.co")) {
-      return JSON.stringify({ error: true });
+      return {
+        body: JSON.stringify({ error: true }),
+        serverDate: null,
+      };
     }
-    return JSON.stringify({
-      ip: "104.22.194.83",
-      country: "US",
-      region: "California",
-      city: "Los Angeles",
-      timezone: "America/Los_Angeles",
-    });
+    return {
+      body: JSON.stringify({
+        ip: "104.22.194.83",
+        country: "US",
+        region: "California",
+        city: "Los Angeles",
+        org: "AS13335 Cloudflare",
+        timezone: "America/Los_Angeles",
+      }),
+      serverDate: "Fri, 11 Dec 2026 08:03:23 GMT",
+    };
   });
 
   assert.equal(calls.length, 3);
   assert.equal(result.provider, "ipinfo.io");
   assert.equal(result.countryCode, "US");
   assert.equal(result.ianaTimezone, "America/Los_Angeles");
+  assert.equal(result.isp, "AS13335 Cloudflare");
+  assert.equal(result.serverUtcMs, Date.parse("Fri, 11 Dec 2026 08:03:23 GMT"));
 });
 
-test("evaluateEnvConsistency compares proxy region against Windows timezone and language", () => {
+test("resolveCountryEnvProfile provides verified Windows GeoIDs and locales", () => {
+  assert.equal(resolveCountryEnvProfile("US").geoId, 244);
+  assert.equal(resolveCountryEnvProfile("US").locale, "en-US");
+  assert.equal(resolveCountryEnvProfile("CN").geoId, 45);
+  assert.equal(resolveCountryEnvProfile("CN").locale, "zh-CN");
+  assert.equal(resolveCountryEnvProfile("JP").geoId, 122);
+  assert.equal(resolveCountryEnvProfile("JP").locale, "ja-JP");
+  assert.equal(resolveCountryEnvProfile("TW").geoId, 237);
+  assert.equal(resolveCountryEnvProfile("TW").locale, "zh-TW");
+});
+
+test("evaluateEnvConsistency evaluates timezone, GeoID, locale, language, clock drift, and DNS leak protection", () => {
   assert.equal(
     resolveWindowsTimezoneForIana("America/Los_Angeles"),
     "Pacific Standard Time",
   );
 
+  const serverUtcMs = Date.parse("2026-12-11T08:00:00Z");
   const usGeo = {
     ip: "67.200.126.96",
     countryCode: "US",
     countryName: "United States",
     city: "Los Angeles",
     ianaTimezone: "America/Los_Angeles",
+    serverUtcMs,
     provider: "ipwho.is",
   };
 
-  // China PC vs US proxy -> both mismatch
-  const mismatchReport = evaluateEnvConsistency(usGeo, {
-    windowsTimezone: "China Standard Time",
-    languages: ["zh-Hans-CN", "en-US"],
-    detectedBrowser: "Chrome",
-  });
-  assert.equal(mismatchReport.targetWindowsTimezone, "Pacific Standard Time");
-  assert.equal(mismatchReport.timezoneMatch, false);
-  assert.equal(mismatchReport.recommendedLanguage, "en-US");
-  assert.equal(mismatchReport.languageMatch, false);
-
-  // After fix -> both match
-  const matchedReport = evaluateEnvConsistency(usGeo, {
-    windowsTimezone: "Pacific Standard Time",
-    languages: ["en-US", "zh-Hans-CN"],
-    detectedBrowser: "Chrome",
-  });
-  assert.equal(matchedReport.timezoneMatch, true);
-  assert.equal(matchedReport.languageMatch, true);
-
-  // Singapore proxy vs China PC -> both mismatch
-  const sgReport = evaluateEnvConsistency(
-    {
-      ip: "13.212.1.1",
-      countryCode: "SG",
-      countryName: "Singapore",
-      ianaTimezone: "Asia/Singapore",
-      provider: "ipwho.is",
-    },
+  // China PC vs US proxy + large clock drift + DNS leak protection off -> only 0/6 match
+  const mismatchReport = evaluateEnvConsistency(
+    usGeo,
     {
       windowsTimezone: "China Standard Time",
-      languages: ["zh-Hans-CN"],
-      detectedBrowser: "Edge",
+      languages: ["zh-Hans-CN", "en-US"],
+      geoId: 45,
+      geoCountryCode: "CN",
+      localeName: "zh-CN",
+      detectedBrowser: "Chrome",
+    },
+    {
+      dnsLeakProtectionEnabled: false,
+      nowUtcMs: serverUtcMs + 95_000,
     },
   );
-  assert.equal(sgReport.targetWindowsTimezone, "Singapore Standard Time");
-  assert.equal(sgReport.timezoneMatch, false);
-  assert.equal(sgReport.recommendedLanguage, "en-SG");
-  assert.equal(sgReport.languageMatch, false);
+  assert.equal(mismatchReport.targetWindowsTimezone, "Pacific Standard Time");
+  assert.equal(mismatchReport.timezoneMatch, false);
+  assert.equal(mismatchReport.targetGeoId, 244);
+  assert.equal(mismatchReport.geoMatch, false);
+  assert.equal(mismatchReport.recommendedLocale, "en-US");
+  assert.equal(mismatchReport.localeMatch, false);
+  assert.equal(mismatchReport.recommendedLanguage, "en-US");
+  assert.equal(mismatchReport.languageMatch, false);
+  assert.equal(mismatchReport.clockOffsetSec, 95);
+  assert.equal(mismatchReport.clockMatch, false);
+  assert.equal(mismatchReport.dnsLeakProtectionEnabled, false);
+  assert.equal(mismatchReport.matchedCount, 0);
+  assert.equal(mismatchReport.score, 0);
 
-  // Taiwan PC vs Taiwan proxy -> both match
-  const twReport = evaluateEnvConsistency(
+  // After full alignment & clock within 30s -> 6/6 (100%)
+  const matchedReport = evaluateEnvConsistency(
+    usGeo,
     {
-      ip: "114.32.1.1",
-      countryCode: "TW",
-      countryName: "Taiwan",
-      ianaTimezone: "Asia/Taipei",
-      provider: "ipwho.is",
+      windowsTimezone: "Pacific Standard Time",
+      languages: ["en-US", "zh-Hans-CN"],
+      geoId: 244,
+      geoCountryCode: "US",
+      localeName: "en-US",
+      detectedBrowser: "Chrome",
     },
     {
-      windowsTimezone: "Taipei Standard Time",
-      languages: ["zh-Hant-TW"],
-      detectedBrowser: null,
+      dnsLeakProtectionEnabled: true,
+      nowUtcMs: serverUtcMs + 12_000,
     },
   );
-  assert.equal(twReport.timezoneMatch, true);
-  assert.equal(twReport.languageMatch, true);
+  assert.equal(matchedReport.timezoneMatch, true);
+  assert.equal(matchedReport.geoMatch, true);
+  assert.equal(matchedReport.localeMatch, true);
+  assert.equal(matchedReport.languageMatch, true);
+  assert.equal(matchedReport.clockOffsetSec, 12);
+  assert.equal(matchedReport.clockMatch, true);
+  assert.equal(matchedReport.matchedCount, 6);
+  assert.equal(matchedReport.score, 100);
+
+  // Override IANA timezone (e.g. aligning to America/Chicago for sites with differing GeoIP city)
+  const overrideReport = evaluateEnvConsistency(
+    usGeo,
+    {
+      windowsTimezone: "Pacific Standard Time",
+      languages: ["en-US"],
+      geoId: 244,
+      geoCountryCode: "US",
+      localeName: "en-US",
+      detectedBrowser: "Chrome",
+    },
+    {
+      overrideIanaTimezone: "America/Chicago",
+      dnsLeakProtectionEnabled: true,
+      nowUtcMs: serverUtcMs,
+    },
+  );
+  assert.equal(overrideReport.effectiveIanaTimezone, "America/Chicago");
+  assert.equal(overrideReport.targetWindowsTimezone, "Central Standard Time");
+  assert.equal(overrideReport.timezoneMatch, false);
+  assert.equal(overrideReport.matchedCount, 5);
+
+  // Multi-timezone choices include detected timezone first without duplicates
+  const choices = getCountryTimezoneChoices("US", "America/Los_Angeles");
+  assert.equal(choices[0], "America/Los_Angeles");
+  assert.ok(choices.includes("America/Chicago"));
+  assert.equal(new Set(choices).size, choices.length);
 });
 
-test("migratePersistedState preserves valid systemEnvBackup and discards invalid backup objects", () => {
-  const valid = migratePersistedState(
+test("createSystemEnvBackup and migratePersistedState handle both legacy and extended env backups", () => {
+  const backup = createSystemEnvBackup({
+    windowsTimezone: "China Standard Time",
+    languages: ["zh-Hans-CN", "en-US"],
+    geoId: 45,
+    geoCountryCode: "CN",
+    localeName: "zh-CN",
+    detectedBrowser: "Chrome",
+  });
+  assert.equal(backup.geoId, 45);
+  assert.equal(backup.geoCountryCode, "CN");
+  assert.equal(backup.localeName, "zh-CN");
+
+  const legacy = migratePersistedState(
     {
       systemEnvBackup: {
         windowsTimezone: "China Standard Time",
@@ -188,9 +256,31 @@ test("migratePersistedState preserves valid systemEnvBackup and discards invalid
     },
     2,
   );
-  assert.deepEqual(valid.systemEnvBackup, {
+  assert.deepEqual(legacy.systemEnvBackup, {
     windowsTimezone: "China Standard Time",
     languages: ["zh-Hans-CN", "en-US"],
+    savedAt: 1700000000000,
+  });
+
+  const extended = migratePersistedState(
+    {
+      systemEnvBackup: {
+        windowsTimezone: "China Standard Time",
+        languages: ["zh-Hans-CN", "en-US"],
+        geoId: 45,
+        geoCountryCode: "cn",
+        localeName: "zh-CN",
+        savedAt: 1700000000000,
+      },
+    },
+    3,
+  );
+  assert.deepEqual(extended.systemEnvBackup, {
+    windowsTimezone: "China Standard Time",
+    languages: ["zh-Hans-CN", "en-US"],
+    geoId: 45,
+    geoCountryCode: "CN",
+    localeName: "zh-CN",
     savedAt: 1700000000000,
   });
 
@@ -201,7 +291,7 @@ test("migratePersistedState preserves valid systemEnvBackup and discards invalid
         languages: [],
       },
     },
-    2,
+    3,
   );
   assert.equal(invalid.systemEnvBackup, undefined);
 });

@@ -205,6 +205,11 @@ export function buildTerminalProxyCommand(shell: "powershell" | "cmd" = "powersh
   return '$env:HTTP_PROXY="http://127.0.0.1:7890"; $env:HTTPS_PROXY="http://127.0.0.1:7890"; $env:ALL_PROXY="socks5://127.0.0.1:7890"';
 }
 
+export interface ProxyProbeResult {
+  body: string;
+  serverDate: string | null;
+}
+
 export async function fetchTextViaProxy(url: string): Promise<string> {
   if (isTauriRuntime()) {
     return invoke<string>("fetch_proxy_text", { url });
@@ -216,11 +221,28 @@ export async function fetchTextViaProxy(url: string): Promise<string> {
   return res.text();
 }
 
+export async function fetchProxyProbe(url: string): Promise<ProxyProbeResult> {
+  if (isTauriRuntime()) {
+    return invoke<ProxyProbeResult>("fetch_proxy_probe", { url });
+  }
+  const res = await fetch(url);
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status}`);
+  }
+  return {
+    body: await res.text(),
+    serverDate: res.headers.get("date"),
+  };
+}
+
 export async function getSystemEnvInfo(): Promise<SystemEnvInfo> {
   if (!isTauriRuntime()) {
     return {
       windowsTimezone: "China Standard Time",
       languages: [typeof navigator !== "undefined" ? navigator.language : "zh-CN"],
+      geoId: 45,
+      geoCountryCode: "CN",
+      localeName: "zh-CN",
       detectedBrowser: null,
     };
   }
@@ -245,6 +267,27 @@ export async function setSystemLanguages(
     languages,
     exactRestore,
   });
+}
+
+export async function setSystemGeoId(geoId: number): Promise<void> {
+  if (!isTauriRuntime()) {
+    throw new Error("非桌面环境不支持修改系统国家/地区");
+  }
+  await invoke("set_system_geo_id", { geoId });
+}
+
+export async function setSystemLocale(localeName: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    throw new Error("非桌面环境不支持修改系统区域格式");
+  }
+  await invoke("set_system_locale", { localeName });
+}
+
+export async function syncSystemClock(): Promise<void> {
+  if (!isTauriRuntime()) {
+    throw new Error("非桌面环境不支持同步系统时钟");
+  }
+  await invoke("sync_system_clock");
 }
 
 export async function launchLocalizedBrowser(

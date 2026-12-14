@@ -491,3 +491,31 @@ test("clipboard URL and raw Clash YAML both import, and refresh keeps the node i
     pasted.dispose();
   }
 });
+
+test("Clash hysteria2 parses hop-interval-max and bbr-profile into sing-box outbound", () => {
+  const batch = parseShareBatch(`
+proxies:
+  - name: hy2-115
+    type: hysteria2
+    server: 198.51.100.10
+    port: 443
+    ports: 20000-40000
+    hop-interval: 20s
+    hop-interval-max: 45s
+    bbr-profile: aggressive
+    password: secret
+    sni: www.bing.com
+    skip-cert-verify: true
+`);
+  assert.equal(batch.skipped.length, 0);
+  const node = batch.nodes[0]!;
+  assert.equal(node.hysteria2?.hopInterval, "20s");
+  assert.equal(node.hysteria2?.hopIntervalMax, "45s");
+  assert.equal(node.hysteria2?.bbrProfile, "aggressive");
+  assert.equal(roundTripKey(node), getNodeConnectionKey(node));
+
+  const outbound = nodeToSingBoxOutbound(node, 0, 0);
+  assert.equal(outbound.hop_interval, "20s");
+  assert.equal(outbound.hop_interval_max, "45s");
+  assert.equal(outbound.bbr_profile, "aggressive");
+});

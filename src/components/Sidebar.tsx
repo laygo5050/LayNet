@@ -1,4 +1,5 @@
 import {
+  Compass,
   Gauge,
   Laptop,
   Moon,
@@ -22,6 +23,7 @@ export function Sidebar() {
   const theme = useAppStore((s) => s.theme);
   const setTheme = useAppStore((s) => s.setTheme);
   const isAdmin = useAppStore((s) => s.isAdmin);
+  const systemEnvBackup = useAppStore((s) => s.systemEnvBackup);
   const setShowTunPrivilegeModal = useAppStore(
     (s) => s.setShowTunPrivilegeModal,
   );
@@ -37,9 +39,16 @@ export function Sidebar() {
     label: string;
     icon: typeof Gauge;
     badge?: number;
+    dot?: boolean;
   }[] = [
     { id: "dashboard", label: "控制台", icon: Gauge },
     { id: "nodes", label: "节点库", icon: Server, badge: nodeCount },
+    {
+      id: "env",
+      label: "环境检测",
+      icon: Compass,
+      dot: systemEnvBackup !== null,
+    },
     { id: "settings", label: "设置", icon: SlidersHorizontal },
   ];
 
@@ -91,6 +100,9 @@ export function Sidebar() {
                   >
                     {item.badge > 99 ? "99" : item.badge}
                   </span>
+                )}
+                {item.dot && (
+                  <span className="absolute right-0.5 top-0.5 h-2.5 w-2.5 rounded-full bg-amber-500 ring-2 ring-white dark:ring-[#14171F]" />
                 )}
               </button>
             );

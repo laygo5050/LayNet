@@ -1,9 +1,10 @@
 import type {
   EnvCheckReport,
   ProxyGeoInfo,
+  SystemEnvBackup,
   SystemEnvInfo,
 } from "../types/proxy";
-import { fetchTextViaProxy } from "./tauriBridge";
+import { fetchProxyProbe, type ProxyProbeResult } from "./tauriBridge";
 
 export const IANA_TO_WINDOWS_TZ: Record<string, string> = {
   // UTC / GMT
@@ -113,59 +114,116 @@ export const IANA_TO_WINDOWS_TZ: Record<string, string> = {
   "Africa/Lagos": "W. Central Africa Standard Time",
 };
 
-const COUNTRY_LANGUAGE_MAP: Record<
-  string,
-  { primary: string; label: string; accepted: string[] }
-> = {
-  US: { primary: "en-US", label: "英语 (美国)", accepted: ["en-US", "en"] },
-  GB: { primary: "en-GB", label: "英语 (英国)", accepted: ["en-GB", "en"] },
-  CA: { primary: "en-CA", label: "英语 (加拿大)", accepted: ["en-CA", "fr-CA", "en"] },
-  AU: { primary: "en-AU", label: "英语 (澳大利亚)", accepted: ["en-AU", "en"] },
-  NZ: { primary: "en-NZ", label: "英语 (新西兰)", accepted: ["en-NZ", "en"] },
-  IE: { primary: "en-IE", label: "英语 (爱尔兰)", accepted: ["en-IE", "en"] },
-  SG: { primary: "en-SG", label: "英语 (新加坡)", accepted: ["en-SG", "zh-SG", "en"] },
-  HK: { primary: "zh-HK", label: "繁体中文 (香港)", accepted: ["zh-HK", "en-HK"] },
-  MO: { primary: "zh-MO", label: "繁体中文 (澳门)", accepted: ["zh-MO", "pt-MO"] },
-  TW: { primary: "zh-TW", label: "繁体中文 (台湾)", accepted: ["zh-TW"] },
-  CN: { primary: "zh-CN", label: "简体中文 (中国)", accepted: ["zh-CN"] },
-  JP: { primary: "ja-JP", label: "日语 (日本)", accepted: ["ja-JP", "ja"] },
-  KR: { primary: "ko-KR", label: "韩语 (韩国)", accepted: ["ko-KR", "ko"] },
-  DE: { primary: "de-DE", label: "德语 (德国)", accepted: ["de-DE", "de"] },
-  AT: { primary: "de-AT", label: "德语 (奥地利)", accepted: ["de-AT", "de"] },
-  CH: { primary: "de-CH", label: "德语 (瑞士)", accepted: ["de-CH", "fr-CH", "it-CH", "de"] },
-  FR: { primary: "fr-FR", label: "法语 (法国)", accepted: ["fr-FR", "fr"] },
-  NL: { primary: "nl-NL", label: "荷兰语 (荷兰)", accepted: ["nl-NL", "nl"] },
-  BE: { primary: "nl-BE", label: "荷兰语/法语 (比利时)", accepted: ["nl-BE", "fr-BE", "nl", "fr"] },
-  ES: { primary: "es-ES", label: "西班牙语 (西班牙)", accepted: ["es-ES", "es"] },
-  IT: { primary: "it-IT", label: "意大利语 (意大利)", accepted: ["it-IT", "it"] },
-  PT: { primary: "pt-PT", label: "葡萄牙语 (葡萄牙)", accepted: ["pt-PT", "pt"] },
-  BR: { primary: "pt-BR", label: "葡萄牙语 (巴西)", accepted: ["pt-BR", "pt"] },
-  MX: { primary: "es-MX", label: "西班牙语 (墨西哥)", accepted: ["es-MX", "es"] },
-  AR: { primary: "es-AR", label: "西班牙语 (阿根廷)", accepted: ["es-AR", "es"] },
-  RU: { primary: "ru-RU", label: "俄语 (俄罗斯)", accepted: ["ru-RU", "ru"] },
-  UA: { primary: "uk-UA", label: "乌克兰语 (乌克兰)", accepted: ["uk-UA", "uk"] },
-  PL: { primary: "pl-PL", label: "波兰语 (波兰)", accepted: ["pl-PL", "pl"] },
-  SE: { primary: "sv-SE", label: "瑞典语 (瑞典)", accepted: ["sv-SE", "sv"] },
-  NO: { primary: "nb-NO", label: "挪威语 (挪威)", accepted: ["nb-NO", "nn-NO", "no"] },
-  FI: { primary: "fi-FI", label: "芬兰语 (芬兰)", accepted: ["fi-FI", "fi"] },
-  DK: { primary: "da-DK", label: "丹麦语 (丹麦)", accepted: ["da-DK", "da"] },
-  TR: { primary: "tr-TR", label: "土耳其语 (土耳其)", accepted: ["tr-TR", "tr"] },
-  IN: { primary: "en-IN", label: "英语 (印度)", accepted: ["en-IN", "hi-IN", "en"] },
-  TH: { primary: "th-TH", label: "泰语 (泰国)", accepted: ["th-TH", "th"] },
-  VN: { primary: "vi-VN", label: "越南语 (越南)", accepted: ["vi-VN", "vi"] },
-  MY: { primary: "ms-MY", label: "马来语 (马来西亚)", accepted: ["ms-MY", "en-MY"] },
-  ID: { primary: "id-ID", label: "印尼语 (印度尼西亚)", accepted: ["id-ID", "id"] },
-  PH: { primary: "en-PH", label: "英语 (菲律宾)", accepted: ["en-PH", "fil-PH", "en"] },
-  AE: { primary: "ar-AE", label: "阿拉伯语 (阿联酋)", accepted: ["ar-AE", "ar"] },
-  IL: { primary: "he-IL", label: "希伯来语 (以色列)", accepted: ["he-IL", "he"] },
-  ZA: { primary: "en-ZA", label: "英语 (南非)", accepted: ["en-ZA", "en"] },
+export interface CountryEnvProfile {
+  primary: string;
+  label: string;
+  accepted: string[];
+  geoId: number;
+  locale: string;
+}
+
+const COUNTRY_ENV_MAP: Record<string, CountryEnvProfile> = {
+  US: { primary: "en-US", label: "英语 (美国)", accepted: ["en-US", "en"], geoId: 244, locale: "en-US" },
+  GB: { primary: "en-GB", label: "英语 (英国)", accepted: ["en-GB", "en"], geoId: 242, locale: "en-GB" },
+  CA: { primary: "en-CA", label: "英语 (加拿大)", accepted: ["en-CA", "fr-CA", "en"], geoId: 39, locale: "en-CA" },
+  AU: { primary: "en-AU", label: "英语 (澳大利亚)", accepted: ["en-AU", "en"], geoId: 12, locale: "en-AU" },
+  NZ: { primary: "en-NZ", label: "英语 (新西兰)", accepted: ["en-NZ", "en"], geoId: 183, locale: "en-NZ" },
+  IE: { primary: "en-IE", label: "英语 (爱尔兰)", accepted: ["en-IE", "en"], geoId: 68, locale: "en-IE" },
+  SG: { primary: "en-SG", label: "英语 (新加坡)", accepted: ["en-SG", "zh-SG", "en"], geoId: 215, locale: "en-SG" },
+  HK: { primary: "zh-HK", label: "繁体中文 (香港)", accepted: ["zh-HK", "en-HK"], geoId: 104, locale: "zh-HK" },
+  MO: { primary: "zh-MO", label: "繁体中文 (澳门)", accepted: ["zh-MO", "pt-MO"], geoId: 151, locale: "zh-MO" },
+  TW: { primary: "zh-TW", label: "繁体中文 (台湾)", accepted: ["zh-TW"], geoId: 237, locale: "zh-TW" },
+  CN: { primary: "zh-CN", label: "简体中文 (中国)", accepted: ["zh-CN"], geoId: 45, locale: "zh-CN" },
+  JP: { primary: "ja-JP", label: "日语 (日本)", accepted: ["ja-JP", "ja"], geoId: 122, locale: "ja-JP" },
+  KR: { primary: "ko-KR", label: "韩语 (韩国)", accepted: ["ko-KR", "ko"], geoId: 134, locale: "ko-KR" },
+  DE: { primary: "de-DE", label: "德语 (德国)", accepted: ["de-DE", "de"], geoId: 94, locale: "de-DE" },
+  AT: { primary: "de-AT", label: "德语 (奥地利)", accepted: ["de-AT", "de"], geoId: 14, locale: "de-AT" },
+  CH: { primary: "de-CH", label: "德语 (瑞士)", accepted: ["de-CH", "fr-CH", "it-CH", "de"], geoId: 223, locale: "de-CH" },
+  FR: { primary: "fr-FR", label: "法语 (法国)", accepted: ["fr-FR", "fr"], geoId: 84, locale: "fr-FR" },
+  NL: { primary: "nl-NL", label: "荷兰语 (荷兰)", accepted: ["nl-NL", "nl"], geoId: 176, locale: "nl-NL" },
+  BE: { primary: "nl-BE", label: "荷兰语/法语 (比利时)", accepted: ["nl-BE", "fr-BE", "nl", "fr"], geoId: 21, locale: "nl-BE" },
+  ES: { primary: "es-ES", label: "西班牙语 (西班牙)", accepted: ["es-ES", "es"], geoId: 217, locale: "es-ES" },
+  IT: { primary: "it-IT", label: "意大利语 (意大利)", accepted: ["it-IT", "it"], geoId: 118, locale: "it-IT" },
+  PT: { primary: "pt-PT", label: "葡萄牙语 (葡萄牙)", accepted: ["pt-PT", "pt"], geoId: 193, locale: "pt-PT" },
+  BR: { primary: "pt-BR", label: "葡萄牙语 (巴西)", accepted: ["pt-BR", "pt"], geoId: 32, locale: "pt-BR" },
+  MX: { primary: "es-MX", label: "西班牙语 (墨西哥)", accepted: ["es-MX", "es"], geoId: 166, locale: "es-MX" },
+  AR: { primary: "es-AR", label: "西班牙语 (阿根廷)", accepted: ["es-AR", "es"], geoId: 11, locale: "es-AR" },
+  RU: { primary: "ru-RU", label: "俄语 (俄罗斯)", accepted: ["ru-RU", "ru"], geoId: 203, locale: "ru-RU" },
+  UA: { primary: "uk-UA", label: "乌克兰语 (乌克兰)", accepted: ["uk-UA", "uk"], geoId: 241, locale: "uk-UA" },
+  PL: { primary: "pl-PL", label: "波兰语 (波兰)", accepted: ["pl-PL", "pl"], geoId: 191, locale: "pl-PL" },
+  SE: { primary: "sv-SE", label: "瑞典语 (瑞典)", accepted: ["sv-SE", "sv"], geoId: 221, locale: "sv-SE" },
+  NO: { primary: "nb-NO", label: "挪威语 (挪威)", accepted: ["nb-NO", "nn-NO", "no"], geoId: 177, locale: "nb-NO" },
+  FI: { primary: "fi-FI", label: "芬兰语 (芬兰)", accepted: ["fi-FI", "fi"], geoId: 77, locale: "fi-FI" },
+  DK: { primary: "da-DK", label: "丹麦语 (丹麦)", accepted: ["da-DK", "da"], geoId: 61, locale: "da-DK" },
+  TR: { primary: "tr-TR", label: "土耳其语 (土耳其)", accepted: ["tr-TR", "tr"], geoId: 235, locale: "tr-TR" },
+  IN: { primary: "en-IN", label: "英语 (印度)", accepted: ["en-IN", "hi-IN", "en"], geoId: 113, locale: "en-IN" },
+  TH: { primary: "th-TH", label: "泰语 (泰国)", accepted: ["th-TH", "th"], geoId: 227, locale: "th-TH" },
+  VN: { primary: "vi-VN", label: "越南语 (越南)", accepted: ["vi-VN", "vi"], geoId: 251, locale: "vi-VN" },
+  MY: { primary: "ms-MY", label: "马来语 (马来西亚)", accepted: ["ms-MY", "en-MY"], geoId: 167, locale: "ms-MY" },
+  ID: { primary: "id-ID", label: "印尼语 (印度尼西亚)", accepted: ["id-ID", "id"], geoId: 111, locale: "id-ID" },
+  PH: { primary: "en-PH", label: "英语 (菲律宾)", accepted: ["en-PH", "fil-PH", "en"], geoId: 201, locale: "en-PH" },
+  AE: { primary: "ar-AE", label: "阿拉伯语 (阿联酋)", accepted: ["ar-AE", "ar"], geoId: 224, locale: "ar-AE" },
+  IL: { primary: "he-IL", label: "希伯来语 (以色列)", accepted: ["he-IL", "he"], geoId: 117, locale: "he-IL" },
+  ZA: { primary: "en-ZA", label: "英语 (南非)", accepted: ["en-ZA", "en"], geoId: 209, locale: "en-ZA" },
 };
 
-const DEFAULT_LANGUAGE_ENTRY = {
+const DEFAULT_COUNTRY_ENV_PROFILE: CountryEnvProfile = {
   primary: "en-US",
   label: "英语 (美国)",
   accepted: ["en-US", "en"],
+  geoId: 244,
+  locale: "en-US",
 };
+
+export const COUNTRY_COMMON_TIMEZONES: Record<string, string[]> = {
+  US: [
+    "America/Los_Angeles",
+    "America/Denver",
+    "America/Phoenix",
+    "America/Chicago",
+    "America/New_York",
+    "America/Anchorage",
+    "Pacific/Honolulu",
+  ],
+  CA: [
+    "America/Vancouver",
+    "America/Edmonton",
+    "America/Winnipeg",
+    "America/Toronto",
+    "America/Montreal",
+    "America/Halifax",
+    "America/St_Johns",
+  ],
+  AU: [
+    "Australia/Perth",
+    "Australia/Adelaide",
+    "Australia/Brisbane",
+    "Australia/Sydney",
+    "Australia/Melbourne",
+  ],
+  MX: ["America/Tijuana", "America/Monterrey", "America/Mexico_City"],
+  BR: ["America/Sao_Paulo"],
+  RU: ["Europe/Moscow"],
+  ID: ["Asia/Jakarta"],
+};
+
+export function getCountryTimezoneChoices(
+  countryCode: string,
+  detectedIana?: string,
+): string[] {
+  const code = countryCode.trim().toUpperCase();
+  const base = COUNTRY_COMMON_TIMEZONES[code] ?? [];
+  const merged: string[] = [];
+  if (detectedIana && detectedIana.trim()) {
+    merged.push(detectedIana.trim());
+  }
+  for (const tz of base) {
+    if (!merged.includes(tz)) {
+      merged.push(tz);
+    }
+  }
+  return merged;
+}
 
 export function normalizeLanguageTag(tag: string): string {
   const parts = tag
@@ -219,47 +277,132 @@ export function resolveWindowsTimezoneForIana(ianaTimezone: string): string | nu
   return null;
 }
 
+export function resolveCountryEnvProfile(countryCode: string): CountryEnvProfile {
+  const code = countryCode.trim().toUpperCase();
+  return COUNTRY_ENV_MAP[code] ?? DEFAULT_COUNTRY_ENV_PROFILE;
+}
+
 export function resolveLanguageProfileForCountry(countryCode: string): {
   primary: string;
   label: string;
   accepted: string[];
 } {
-  const code = countryCode.trim().toUpperCase();
-  return COUNTRY_LANGUAGE_MAP[code] ?? DEFAULT_LANGUAGE_ENTRY;
+  const profile = resolveCountryEnvProfile(countryCode);
+  return {
+    primary: profile.primary,
+    label: profile.label,
+    accepted: profile.accepted,
+  };
+}
+
+export interface EvaluateEnvOptions {
+  overrideIanaTimezone?: string | null;
+  dnsLeakProtectionEnabled?: boolean;
+  nowUtcMs?: number;
+}
+
+export function createSystemEnvBackup(env: SystemEnvInfo): SystemEnvBackup {
+  return {
+    windowsTimezone: env.windowsTimezone,
+    languages: env.languages,
+    geoId: env.geoId ?? null,
+    geoCountryCode: env.geoCountryCode ?? null,
+    localeName: env.localeName ?? null,
+    savedAt: Date.now(),
+  };
 }
 
 export function evaluateEnvConsistency(
   proxyGeo: ProxyGeoInfo,
   localEnv: SystemEnvInfo,
+  options: EvaluateEnvOptions = {},
 ): EnvCheckReport {
+  const effectiveIanaTimezone =
+    options.overrideIanaTimezone && options.overrideIanaTimezone.trim()
+      ? options.overrideIanaTimezone.trim()
+      : proxyGeo.ianaTimezone;
+
   const targetWindowsTimezone = resolveWindowsTimezoneForIana(
-    proxyGeo.ianaTimezone,
+    effectiveIanaTimezone,
   );
   const timezoneMatch =
     targetWindowsTimezone !== null &&
     localEnv.windowsTimezone.trim().toLowerCase() ===
       targetWindowsTimezone.trim().toLowerCase();
 
-  const langProfile = resolveLanguageProfileForCountry(proxyGeo.countryCode);
+  const envProfile = resolveCountryEnvProfile(proxyGeo.countryCode);
+  const targetCountryCode = proxyGeo.countryCode.trim().toUpperCase();
+  const targetGeoId = envProfile.geoId ?? null;
+  const geoMatch =
+    (targetGeoId !== null && localEnv.geoId === targetGeoId) ||
+    (Boolean(localEnv.geoCountryCode) &&
+      localEnv.geoCountryCode!.trim().toUpperCase() === targetCountryCode);
+
+  const recommendedLocale = envProfile.locale;
+  const localLocaleNormalized = localEnv.localeName
+    ? normalizeLanguageTag(localEnv.localeName)
+    : "";
+  const recommendedLocaleNormalized = normalizeLanguageTag(recommendedLocale);
+  const localeMatch =
+    localLocaleNormalized !== "" &&
+    localLocaleNormalized.toLowerCase() ===
+      recommendedLocaleNormalized.toLowerCase();
+
   const localPrimaryRaw = localEnv.languages[0] ?? "";
   const localPrimaryNormalized = normalizeLanguageTag(localPrimaryRaw);
-  const acceptedNormalized = langProfile.accepted.map(normalizeLanguageTag);
+  const acceptedNormalized = envProfile.accepted.map(normalizeLanguageTag);
   const languageMatch =
     localPrimaryNormalized !== "" &&
     acceptedNormalized.some(
       (acc) => acc.toLowerCase() === localPrimaryNormalized.toLowerCase(),
     );
 
+  const nowUtcMs = options.nowUtcMs ?? Date.now();
+  let clockOffsetSec: number | null = null;
+  let clockMatch = true;
+  if (
+    typeof proxyGeo.serverUtcMs === "number" &&
+    Number.isFinite(proxyGeo.serverUtcMs)
+  ) {
+    clockOffsetSec = Math.round((nowUtcMs - proxyGeo.serverUtcMs) / 1000);
+    clockMatch = Math.abs(clockOffsetSec) <= 30;
+  }
+
+  const dnsLeakProtectionEnabled = options.dnsLeakProtectionEnabled ?? true;
+
+  const totalCount = 6;
+  const matchedCount = [
+    timezoneMatch,
+    geoMatch,
+    localeMatch,
+    languageMatch,
+    clockMatch,
+    dnsLeakProtectionEnabled,
+  ].filter(Boolean).length;
+  const score = Math.round((matchedCount / totalCount) * 100);
+
   return {
     proxyGeo,
     localEnv,
+    effectiveIanaTimezone,
     targetWindowsTimezone,
     timezoneMatch,
-    recommendedLanguage: langProfile.primary,
-    recommendedLanguageLabel: langProfile.label,
-    acceptedLanguages: langProfile.accepted,
+    targetGeoId,
+    targetCountryCode,
+    geoMatch,
+    recommendedLocale,
+    localeMatch,
+    recommendedLanguage: envProfile.primary,
+    recommendedLanguageLabel: envProfile.label,
+    acceptedLanguages: envProfile.accepted,
     localPrimaryLanguage: localPrimaryRaw || "未设置",
     languageMatch,
+    clockOffsetSec,
+    clockMatch,
+    dnsLeakProtectionEnabled,
+    score,
+    matchedCount,
+    totalCount,
   };
 }
 
@@ -293,6 +436,16 @@ export function parseGeoProviderResponse(
         : null;
     const ianaTimezone =
       tzObj && typeof tzObj.id === "string" ? tzObj.id.trim() : "";
+    const connObj =
+      data.connection && typeof data.connection === "object"
+        ? (data.connection as Record<string, unknown>)
+        : null;
+    const isp =
+      connObj && typeof connObj.isp === "string" && connObj.isp.trim()
+        ? connObj.isp.trim()
+        : connObj && typeof connObj.org === "string" && connObj.org.trim()
+          ? connObj.org.trim()
+          : undefined;
     if (!ip || !countryCode || !ianaTimezone) return null;
     return {
       ip,
@@ -300,6 +453,7 @@ export function parseGeoProviderResponse(
       countryName,
       region: typeof data.region === "string" ? data.region.trim() : undefined,
       city: typeof data.city === "string" ? data.city.trim() : undefined,
+      ...(isp ? { isp } : {}),
       ianaTimezone,
       provider,
     };
@@ -320,6 +474,10 @@ export function parseGeoProviderResponse(
         : countryCode;
     const ianaTimezone =
       typeof data.timezone === "string" ? data.timezone.trim() : "";
+    const isp =
+      typeof data.org === "string" && data.org.trim()
+        ? data.org.trim()
+        : undefined;
     if (!ip || !countryCode || !ianaTimezone) return null;
     return {
       ip,
@@ -327,6 +485,7 @@ export function parseGeoProviderResponse(
       countryName,
       region: typeof data.region === "string" ? data.region.trim() : undefined,
       city: typeof data.city === "string" ? data.city.trim() : undefined,
+      ...(isp ? { isp } : {}),
       ianaTimezone,
       provider,
     };
@@ -338,6 +497,10 @@ export function parseGeoProviderResponse(
     typeof data.country === "string" ? data.country.trim().toUpperCase() : "";
   const ianaTimezone =
     typeof data.timezone === "string" ? data.timezone.trim() : "";
+  const isp =
+    typeof data.org === "string" && data.org.trim()
+      ? data.org.trim()
+      : undefined;
   if (!ip || !countryCode || !ianaTimezone) return null;
   return {
     ip,
@@ -345,6 +508,7 @@ export function parseGeoProviderResponse(
     countryName: countryCode,
     region: typeof data.region === "string" ? data.region.trim() : undefined,
     city: typeof data.city === "string" ? data.city.trim() : undefined,
+    ...(isp ? { isp } : {}),
     ianaTimezone,
     provider,
   };
@@ -359,15 +523,27 @@ const GEO_PROVIDERS: ReadonlyArray<{
   { name: "ipinfo.io", url: "https://ipinfo.io/json" },
 ];
 
+export type GeoProbeFetcher = (
+  url: string,
+) => Promise<string | ProxyProbeResult>;
+
 export async function probeProxyGeo(
-  fetcher: (url: string) => Promise<string> = fetchTextViaProxy,
+  fetcher: GeoProbeFetcher = fetchProxyProbe,
 ): Promise<ProxyGeoInfo> {
   const errors: string[] = [];
   for (const p of GEO_PROVIDERS) {
     try {
-      const body = await fetcher(p.url);
+      const raw = await fetcher(p.url);
+      const body = typeof raw === "string" ? raw : raw.body;
+      const serverDate = typeof raw === "string" ? null : raw.serverDate;
       const parsed = parseGeoProviderResponse(p.name, body);
       if (parsed) {
+        if (serverDate) {
+          const parsedMs = Date.parse(serverDate);
+          if (Number.isFinite(parsedMs)) {
+            parsed.serverUtcMs = parsedMs;
+          }
+        }
         return parsed;
       }
       errors.push(`${p.name}: 返回格式无效`);
