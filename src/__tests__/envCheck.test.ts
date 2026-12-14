@@ -1,8 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  createEnvProbeCoordinator,
   createSystemEnvBackup,
+  describeDnsMutationToast,
+  crossCheckExitCountry,
   evaluateEnvConsistency,
+  getApplicableManualFixes,
+  summarizeEnvFixToast,
   getCountryTimezoneChoices,
   normalizeLanguageTag,
   parseGeoProviderResponse,
@@ -132,7 +137,7 @@ test("resolveCountryEnvProfile provides verified Windows GeoIDs and locales", ()
   assert.equal(resolveCountryEnvProfile("TW").locale, "zh-TW");
 });
 
-test("evaluateEnvConsistency evaluates timezone, GeoID, locale, language, clock drift, and DNS leak protection", () => {
+test("evaluateEnvConsistency evaluates timezone, GeoID, locale, language, clock drift, and separates DNS policy from evidence", () => {
   assert.equal(
     resolveWindowsTimezoneForIana("America/Los_Angeles"),
     "Pacific Standard Time",
@@ -146,10 +151,11 @@ test("evaluateEnvConsistency evaluates timezone, GeoID, locale, language, clock 
     city: "Los Angeles",
     ianaTimezone: "America/Los_Angeles",
     serverUtcMs,
+    sampledAt: serverUtcMs + 95_000,
     provider: "ipwho.is",
   };
 
-  // China PC vs US proxy + large clock drift + DNS leak protection off -> only 0/6 match
+  // China PC vs US proxy + large clock drift + DNS leak protection off
   const mismatchReport = evaluateEnvConsistency(
     usGeo,
     {
@@ -162,7 +168,8 @@ test("evaluateEnvConsistency evaluates timezone, GeoID, locale, language, clock 
     },
     {
       dnsLeakProtectionEnabled: false,
-      nowUtcMs: serverUtcMs + 95_000,
+      dnsPolicyStatus: "disabled",
+      dnsEvidenceStatus: "unverified",
     },
   );
   assert.equal(mismatchReport.targetWindowsTimezone, "Pacific Standard Time");
@@ -174,14 +181,16 @@ test("evaluateEnvConsistency evaluates timezone, GeoID, locale, language, clock 
   assert.equal(mismatchReport.recommendedLanguage, "en-US");
   assert.equal(mismatchReport.languageMatch, false);
   assert.equal(mismatchReport.clockOffsetSec, 95);
+  assert.equal(mismatchReport.clockStatus, "mismatched");
   assert.equal(mismatchReport.clockMatch, false);
   assert.equal(mismatchReport.dnsLeakProtectionEnabled, false);
-  assert.equal(mismatchReport.matchedCount, 0);
-  assert.equal(mismatchReport.score, 0);
+  assert.equal(mismatchReport.dnsPolicyStatus, "disabled");
+  assert.equal(mismatchReport.dnsEvidenceStatus, "unverified");
+  assert.equal("score" in mismatchReport, false);
 
-  // After full alignment & clock within 30s -> 6/6 (100%)
+  // After full alignment & clock within 30s, DNS policy enabled does not fabricate verified evidence
   const matchedReport = evaluateEnvConsistency(
-    usGeo,
+    { ...usGeo, sampledAt: serverUtcMs + 12_000 },
     {
       windowsTimezone: "Pacific Standard Time",
       languages: ["en-US", "zh-Hans-CN"],
@@ -192,7 +201,8 @@ test("evaluateEnvConsistency evaluates timezone, GeoID, locale, language, clock 
     },
     {
       dnsLeakProtectionEnabled: true,
-      nowUtcMs: serverUtcMs + 12_000,
+      dnsPolicyStatus: "enabled",
+      dnsEvidenceStatus: "unverified",
     },
   );
   assert.equal(matchedReport.timezoneMatch, true);
@@ -200,13 +210,14 @@ test("evaluateEnvConsistency evaluates timezone, GeoID, locale, language, clock 
   assert.equal(matchedReport.localeMatch, true);
   assert.equal(matchedReport.languageMatch, true);
   assert.equal(matchedReport.clockOffsetSec, 12);
+  assert.equal(matchedReport.clockStatus, "matched");
   assert.equal(matchedReport.clockMatch, true);
-  assert.equal(matchedReport.matchedCount, 6);
-  assert.equal(matchedReport.score, 100);
+  assert.equal(matchedReport.dnsPolicyStatus, "enabled");
+  assert.equal(matchedReport.dnsEvidenceStatus, "unverified");
 
-  // Override IANA timezone (e.g. aligning to America/Chicago for sites with differing GeoIP city)
+  // Override IANA timezone does not recompute clock offset with Date.now()
   const overrideReport = evaluateEnvConsistency(
-    usGeo,
+    { ...usGeo, sampledAt: serverUtcMs },
     {
       windowsTimezone: "Pacific Standard Time",
       languages: ["en-US"],
@@ -217,20 +228,129 @@ test("evaluateEnvConsistency evaluates timezone, GeoID, locale, language, clock 
     },
     {
       overrideIanaTimezone: "America/Chicago",
-      dnsLeakProtectionEnabled: true,
-      nowUtcMs: serverUtcMs,
+      dnsLeakProtectionEnabled: false,
+      nowUtcMs: serverUtcMs + 999_000,
     },
   );
   assert.equal(overrideReport.effectiveIanaTimezone, "America/Chicago");
   assert.equal(overrideReport.targetWindowsTimezone, "Central Standard Time");
   assert.equal(overrideReport.timezoneMatch, false);
-  assert.equal(overrideReport.matchedCount, 5);
+  assert.equal(overrideReport.clockOffsetSec, 0);
+  assert.equal(overrideReport.clockStatus, "matched");
 
   // Multi-timezone choices include detected timezone first without duplicates
   const choices = getCountryTimezoneChoices("US", "America/Los_Angeles");
   assert.equal(choices[0], "America/Los_Angeles");
   assert.ok(choices.includes("America/Chicago"));
   assert.equal(new Set(choices).size, choices.length);
+});
+
+test("clock drift handles missing/invalid Date as unverified (null) and enforces +/-30s threshold without triggering clock sync", async () => {
+  const baseLocal = {
+    windowsTimezone: "Pacific Standard Time",
+    languages: ["en-US"],
+    geoId: 244,
+    geoCountryCode: "US",
+    localeName: "en-US",
+    detectedBrowser: "Chrome",
+  };
+
+  // Missing HTTP Date via probeProxyGeo
+  const noDateGeo = await probeProxyGeo(
+    async () => ({
+      body: JSON.stringify({
+        success: true,
+        ip: "1.2.3.4",
+        country: "United States",
+        country_code: "US",
+        timezone: { id: "America/Los_Angeles" },
+      }),
+      serverDate: null,
+    }),
+    () => 1_760_000_000_000,
+  );
+  assert.equal(noDateGeo.serverUtcMs, undefined);
+  assert.equal(noDateGeo.sampledAt, 1_760_000_000_000);
+  const noDateReport = evaluateEnvConsistency(noDateGeo, baseLocal);
+  assert.equal(noDateReport.clockOffsetSec, null);
+  assert.equal(noDateReport.clockStatus, "unverified");
+  assert.equal(noDateReport.clockMatch, null);
+  assert.equal(getApplicableManualFixes(noDateReport, "fix-all").needClock, false);
+  assert.equal(getApplicableManualFixes(noDateReport, "fix-clock").needClock, false);
+
+  // Invalid HTTP Date via probeProxyGeo
+  const badDateGeo = await probeProxyGeo(
+    async () => ({
+      body: JSON.stringify({
+        success: true,
+        ip: "1.2.3.4",
+        country: "United States",
+        country_code: "US",
+        timezone: { id: "America/Los_Angeles" },
+      }),
+      serverDate: "not-a-valid-http-date",
+    }),
+    () => 1_760_000_000_000,
+  );
+  assert.equal(badDateGeo.serverUtcMs, undefined);
+  const badDateReport = evaluateEnvConsistency(badDateGeo, baseLocal);
+  assert.equal(badDateReport.clockStatus, "unverified");
+  assert.equal(badDateReport.clockMatch, null);
+  assert.equal(getApplicableManualFixes(badDateReport, "fix-all").needClock, false);
+
+  // Threshold boundaries: +30s, -30s matched; +31s, -31s mismatched
+  const serverUtcMs = Date.parse("2026-12-11T08:00:00Z");
+  for (const [offsetSec, expectedStatus] of [
+    [30, "matched"],
+    [-30, "matched"],
+    [31, "mismatched"],
+    [-31, "mismatched"],
+  ] as const) {
+    const rep = evaluateEnvConsistency(
+      {
+        ...noDateGeo,
+        serverUtcMs,
+        sampledAt: serverUtcMs + offsetSec * 1000,
+      },
+      baseLocal,
+    );
+    assert.equal(rep.clockOffsetSec, offsetSec);
+    assert.equal(rep.clockStatus, expectedStatus);
+    assert.equal(rep.clockMatch, expectedStatus === "matched");
+    assert.equal(
+      getApplicableManualFixes(rep, "fix-all").needClock,
+      expectedStatus === "mismatched",
+    );
+  }
+});
+
+test("createEnvProbeCoordinator discards late probe A when probe B starts, and invalidates on disconnect/node switch/unmount", async () => {
+  const coord = createEnvProbeCoordinator();
+  const committed: string[] = [];
+
+  const runProbe = async (
+    label: string,
+    ctx: string,
+    delayMs: number,
+  ) => {
+    const seq = coord.begin(ctx);
+    await new Promise((r) => setTimeout(r, delayMs));
+    if (coord.canCommit(seq, ctx)) {
+      committed.push(label);
+    }
+  };
+
+  // Probe A is slower than Probe B on a newer context -> only B commits
+  const pA = runProbe("A", "1|rule|sys|node-a||1", 40);
+  const pB = runProbe("B", "1|rule|sys|node-b||1", 10);
+  await Promise.all([pA, pB]);
+  assert.deepEqual(committed, ["B"]);
+
+  // Probe C interrupted by disconnect / reload / unmount (invalidate) -> C never commits
+  const pC = runProbe("C", "1|rule|sys|node-b||2", 25);
+  coord.invalidate();
+  await pC;
+  assert.deepEqual(committed, ["B"]);
 });
 
 test("createSystemEnvBackup and migratePersistedState handle both legacy and extended env backups", () => {
@@ -294,4 +414,153 @@ test("createSystemEnvBackup and migratePersistedState handle both legacy and ext
     3,
   );
   assert.equal(invalid.systemEnvBackup, undefined);
+});
+
+test("DNS fix can run without a geo report and toasts follow the mutation result", () => {
+  const noReport = getApplicableManualFixes(null, "fix-dns", {
+    dnsLeakProtectionEnabled: false,
+  });
+  assert.equal(noReport.needDns, true);
+  assert.equal(noReport.hasAny, true);
+  assert.equal(
+    getApplicableManualFixes(null, "fix-dns", { dnsLeakProtectionEnabled: true }).needDns,
+    false,
+  );
+
+  const rolled = describeDnsMutationToast("rolled_back", true);
+  assert.equal(rolled.type, "error");
+  assert.match(rolled.message, /未启用/);
+  assert.doesNotMatch(rolled.message, /已启用 DNS/);
+
+  const saved = describeDnsMutationToast("saved_offline", true);
+  assert.match(saved.message, /已保存/);
+  assert.doesNotMatch(saved.message, /已启用 DNS/);
+
+  const partial = summarizeEnvFixToast({
+    mode: "fix-all",
+    successes: ["时区"],
+    failures: [describeDnsMutationToast("failed", true).message],
+  });
+  assert.equal(partial.type, "error");
+  assert.match(partial.message, /失败项/);
+  assert.match(partial.message, /DNS 防泄露未能启用/);
+  assert.doesNotMatch(partial.message, /已按参考值执行/);
+});
+
+test("display language is scored like the preferred language and stays unknown when missing", () => {
+  const japan = {
+    ip: "redacted",
+    countryCode: "JP",
+    countryName: "Japan",
+    ianaTimezone: "Asia/Tokyo",
+    provider: "ipwho.is",
+  };
+  const matched = evaluateEnvConsistency(
+    japan,
+    {
+      windowsTimezone: "Tokyo Standard Time",
+      languages: ["ja-JP"],
+      displayLanguages: ["ja"],
+      geoId: 122,
+      geoCountryCode: "JP",
+      localeName: "ja-JP",
+      detectedBrowser: null,
+      autoTimezone: "enabled",
+    },
+  );
+  assert.equal(matched.displayLanguageMatch, true);
+  assert.equal(matched.autoTimezoneWarning, true);
+
+  const mismatched = evaluateEnvConsistency(
+    {
+      ip: "redacted",
+      countryCode: "US",
+      countryName: "United States",
+      ianaTimezone: "America/Los_Angeles",
+      provider: "ipwho.is",
+    },
+    {
+    windowsTimezone: "Pacific Standard Time",
+    languages: ["en-US"],
+    displayLanguages: ["zh-CN"],
+    geoId: 244,
+    geoCountryCode: "US",
+    localeName: "en-US",
+    detectedBrowser: null,
+    autoTimezone: "disabled",
+  });
+  assert.equal(mismatched.displayLanguageMatch, false);
+  assert.equal(mismatched.autoTimezoneWarning, false);
+
+  const unknown = evaluateEnvConsistency(
+    {
+      ip: "redacted",
+      countryCode: "US",
+      countryName: "United States",
+      ianaTimezone: "America/Los_Angeles",
+      provider: "ipwho.is",
+    },
+    {
+    windowsTimezone: "Pacific Standard Time",
+    languages: ["en-US"],
+    geoId: 244,
+    geoCountryCode: "US",
+    localeName: "en-US",
+    detectedBrowser: null,
+  });
+  assert.equal(unknown.displayLanguageMatch, null);
+  assert.equal(unknown.autoTimezoneWarning, false);
+});
+
+test("exit country cross-check reports consistent, conflicting, and insufficient sources", async () => {
+  const bodyFor = (url: string, country: string) => {
+    if (url.includes("ipapi")) {
+      return JSON.stringify({
+        ip: "redacted",
+        country_code: country,
+        country_name: country,
+        timezone: "Etc/UTC",
+      });
+    }
+    if (url.includes("ipinfo")) {
+      return JSON.stringify({
+        ip: "redacted",
+        country,
+        timezone: "Etc/UTC",
+      });
+    }
+    return JSON.stringify({
+      success: true,
+      ip: "redacted",
+      country_code: country,
+      country,
+      timezone: { id: "Etc/UTC" },
+    });
+  };
+  const consistent = await crossCheckExitCountry(async (url) => {
+    if (url.includes("cloudflare")) return "loc=JP\n";
+    return bodyFor(url, "JP");
+  });
+  assert.equal(consistent.status, "consistent");
+  assert.ok(consistent.successCount >= 2);
+
+  const conflict = await crossCheckExitCountry(async (url) => {
+    if (url.includes("cloudflare")) return "loc=US\n";
+    if (url.includes("ipwho")) return bodyFor(url, "JP");
+    return bodyFor(url, "US");
+  });
+  assert.equal(conflict.status, "conflict");
+
+  const thin = await crossCheckExitCountry(async (url) => {
+    if (url.includes("cloudflare")) return "loc=JP\n";
+    throw new Error("down");
+  });
+  assert.equal(thin.status, "insufficient");
+
+  const discarded = await crossCheckExitCountry(
+    async (url) => bodyFor(url, "JP"),
+    () => false,
+  );
+  assert.equal(discarded.status, "discarded");
+  assert.equal(JSON.stringify(consistent).includes("203.0.113"), false);
 });

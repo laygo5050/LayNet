@@ -31,6 +31,89 @@ pub struct SystemEnvInfo {
     pub geo_country_code: Option<String>,
     pub locale_name: Option<String>,
     pub detected_browser: Option<String>,
+    #[serde(default)]
+    pub display_languages: Vec<String>,
+    #[serde(default)]
+    pub system_locale_name: Option<String>,
+    #[serde(default)]
+    pub ansi_code_page: Option<u32>,
+    /// allow | deny | unknown
+    #[serde(default = "unknown_status")]
+    pub location_consent: String,
+    /// enabled | disabled | unknown
+    #[serde(default = "unknown_status")]
+    pub auto_timezone: String,
+    /// present | absent | unknown。不含地址。
+    #[serde(default = "unknown_status")]
+    pub physical_ipv6: String,
+    #[serde(default)]
+    pub physical_ipv6_aliases: Vec<String>,
+}
+
+#[allow(dead_code)]
+fn unknown_status() -> String {
+    "unknown".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdapterV6Probe {
+    pub alias: String,
+    pub if_type: u32,
+    pub tunnel: bool,
+    pub ipv6: Vec<[u8; 16]>,
+}
+
+pub fn classify_location_consent(system_value: Option<&str>, user_value: Option<&str>) -> &'static str {
+    let token = user_value
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .or_else(|| system_value.map(str::trim).filter(|item| !item.is_empty()));
+    match token.map(|item| item.to_ascii_lowercase()) {
+        Some(value) if value == "allow" => "allow",
+        Some(value) if value == "deny" => "deny",
+        Some(_) => "unknown",
+        None => "unknown",
+    }
+}
+
+pub fn classify_auto_timezone(start: Option<u32>) -> &'static str {
+    match start {
+        Some(2) => "enabled",
+        Some(3) | Some(4) => "disabled",
+        _ => "unknown",
+    }
+}
+
+pub fn is_global_unicast_ipv6(addr: &[u8; 16]) -> bool {
+    if addr == &[0u8; 16] || addr == &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1] {
+        return false;
+    }
+    let first = addr[0];
+    if first & 0xfe == 0xfc || first == 0xfe || first == 0xff {
+        return false;
+    }
+    (first & 0xe0) == 0x20
+}
+
+pub fn summarize_physical_ipv6(adapters: &[AdapterV6Probe]) -> (&'static str, Vec<String>) {
+    let mut aliases = Vec::new();
+    for adapter in adapters {
+        let alias = adapter.alias.trim();
+        if alias.is_empty() || alias.eq_ignore_ascii_case("LayTun") {
+            continue;
+        }
+        if adapter.if_type == 24 || adapter.if_type == 131 || adapter.tunnel {
+            continue;
+        }
+        if adapter.ipv6.iter().any(|addr| is_global_unicast_ipv6(addr)) {
+            aliases.push(alias.to_string());
+        }
+    }
+    if aliases.is_empty() {
+        ("absent", aliases)
+    } else {
+        ("present", aliases)
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -416,6 +499,7 @@ pub fn get_system_env_info() -> Result<SystemEnvInfo, String> {
     let (geo_id, geo_country_code) = read_windows_geo();
     let locale_name = read_windows_locale();
     let detected_browser = detect_browser_binary().map(|(name, _)| name);
+    let signals = read_readonly_env_signals();
     Ok(SystemEnvInfo {
         windows_timezone,
         languages,
@@ -423,7 +507,43 @@ pub fn get_system_env_info() -> Result<SystemEnvInfo, String> {
         geo_country_code,
         locale_name,
         detected_browser,
+        display_languages: signals.display_languages,
+        system_locale_name: signals.system_locale_name,
+        ansi_code_page: signals.ansi_code_page,
+        location_consent: signals.location_consent,
+        auto_timezone: signals.auto_timezone,
+        physical_ipv6: signals.physical_ipv6,
+        physical_ipv6_aliases: signals.physical_ipv6_aliases,
     })
+}
+
+struct ReadonlyEnvSignals {
+    display_languages: Vec<String>,
+    system_locale_name: Option<String>,
+    ansi_code_page: Option<u32>,
+    location_consent: String,
+    auto_timezone: String,
+    physical_ipv6: String,
+    physical_ipv6_aliases: Vec<String>,
+}
+
+fn read_readonly_env_signals() -> ReadonlyEnvSignals {
+    #[cfg(windows)]
+    {
+        read_readonly_env_signals_windows()
+    }
+    #[cfg(not(windows))]
+    {
+        ReadonlyEnvSignals {
+            display_languages: Vec::new(),
+            system_locale_name: None,
+            ansi_code_page: None,
+            location_consent: "unknown".to_string(),
+            auto_timezone: "unknown".to_string(),
+            physical_ipv6: "unknown".to_string(),
+            physical_ipv6_aliases: Vec::new(),
+        }
+    }
 }
 
 pub fn set_windows_timezone(tz_id: &str) -> Result<(), String> {
@@ -865,9 +985,280 @@ pub fn fetch_text_via_proxy(url: &str, port: u16) -> Result<String, String> {
     fetch_probe_via_proxy(url, port).map(|res| res.body)
 }
 
+#[cfg(windows)]
+fn read_readonly_env_signals_windows() -> ReadonlyEnvSignals {
+    use std::ptr::null_mut;
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
+        KEY_READ, REG_DWORD, REG_SZ,
+    };
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn read_sz(root: HKEY, subkey: &str, name: &str) -> Option<String> {
+        unsafe {
+            let mut key: HKEY = null_mut();
+            let path = wide(subkey);
+            if RegOpenKeyExW(root, path.as_ptr(), 0, KEY_READ, &mut key) != 0 {
+                return None;
+            }
+            let value_name = wide(name);
+            let mut kind = 0u32;
+            let mut size = 0u32;
+            if RegQueryValueExW(
+                key,
+                value_name.as_ptr(),
+                null_mut(),
+                &mut kind,
+                null_mut(),
+                &mut size,
+            ) != 0
+                || kind != REG_SZ
+                || size < 2
+            {
+                RegCloseKey(key);
+                return None;
+            }
+            let mut buf = vec![0u16; (size as usize / 2) + 1];
+            let status = RegQueryValueExW(
+                key,
+                value_name.as_ptr(),
+                null_mut(),
+                &mut kind,
+                buf.as_mut_ptr() as *mut u8,
+                &mut size,
+            );
+            RegCloseKey(key);
+            if status != 0 {
+                return None;
+            }
+            let end = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+            let text = String::from_utf16_lossy(&buf[..end]).trim().to_string();
+            if text.is_empty() { None } else { Some(text) }
+        }
+    }
+
+    fn read_dword(root: HKEY, subkey: &str, name: &str) -> Option<u32> {
+        unsafe {
+            let mut key: HKEY = null_mut();
+            if RegOpenKeyExW(root, wide(subkey).as_ptr(), 0, KEY_READ, &mut key) != 0 {
+                return None;
+            }
+            let mut kind = 0u32;
+            let mut size = 4u32;
+            let mut value = 0u32;
+            let status = RegQueryValueExW(
+                key,
+                wide(name).as_ptr(),
+                null_mut(),
+                &mut kind,
+                &mut value as *mut u32 as *mut u8,
+                &mut size,
+            );
+            RegCloseKey(key);
+            if status != 0 || kind != REG_DWORD {
+                None
+            } else {
+                Some(value)
+            }
+        }
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetACP() -> u32;
+        fn GetUserPreferredUILanguages(
+            flags: u32,
+            count: *mut u32,
+            buffer: *mut u16,
+            buffer_chars: *mut u32,
+        ) -> i32;
+        fn GetSystemDefaultLocaleName(name: *mut u16, chars: i32) -> i32;
+    }
+
+    let display_languages = unsafe {
+        let mut count = 0u32;
+        let mut chars = 0u32;
+        let mut langs = Vec::new();
+        if GetUserPreferredUILanguages(8, &mut count, null_mut(), &mut chars) != 0 && chars > 1 {
+            let mut buf = vec![0u16; chars as usize];
+            if GetUserPreferredUILanguages(8, &mut count, buf.as_mut_ptr(), &mut chars) != 0 {
+                langs = parse_reg_multi_sz(&buf);
+            }
+        }
+        langs
+    };
+    let system_locale_name = unsafe {
+        let mut buf = [0u16; 85];
+        if GetSystemDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32) > 0 {
+            let end = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+            let text = String::from_utf16_lossy(&buf[..end]).trim().to_string();
+            if text.is_empty() { None } else { Some(text) }
+        } else {
+            None
+        }
+    };
+    let ansi_code_page = unsafe {
+        let page = GetACP();
+        if page == 0 { None } else { Some(page) }
+    };
+    let location_key = r"SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location";
+    let location_consent = classify_location_consent(
+        read_sz(HKEY_LOCAL_MACHINE, location_key, "Value").as_deref(),
+        read_sz(HKEY_CURRENT_USER, location_key, "Value").as_deref(),
+    )
+    .to_string();
+    let auto_timezone = classify_auto_timezone(read_dword(
+        HKEY_LOCAL_MACHINE,
+        r"SYSTEM\CurrentControlSet\Services\tzautoupdate",
+        "Start",
+    ))
+    .to_string();
+    let (physical_ipv6, physical_ipv6_aliases) = read_physical_ipv6();
+    ReadonlyEnvSignals {
+        display_languages,
+        system_locale_name,
+        ansi_code_page,
+        location_consent,
+        auto_timezone,
+        physical_ipv6,
+        physical_ipv6_aliases,
+    }
+}
+
+#[cfg(windows)]
+fn read_physical_ipv6() -> (String, Vec<String>) {
+    use std::ptr::null_mut;
+    #[link(name = "iphlpapi")]
+    unsafe extern "system" {
+        fn GetAdaptersAddresses(
+            family: u32,
+            flags: u32,
+            reserved: *mut core::ffi::c_void,
+            addresses: *mut u8,
+            size: *mut u32,
+        ) -> u32;
+    }
+    const AF_UNSPEC: u32 = 0;
+    const ERROR_BUFFER_OVERFLOW: u32 = 111;
+    unsafe {
+        let mut size = 16_384u32;
+        let mut buffer = vec![0u8; size as usize];
+        let mut code = GetAdaptersAddresses(
+            AF_UNSPEC,
+            0,
+            null_mut(),
+            buffer.as_mut_ptr(),
+            &mut size,
+        );
+        if code == ERROR_BUFFER_OVERFLOW {
+            buffer.resize(size as usize, 0);
+            code = GetAdaptersAddresses(AF_UNSPEC, 0, null_mut(), buffer.as_mut_ptr(), &mut size);
+        }
+        if code != 0 {
+            return ("unknown".to_string(), Vec::new());
+        }
+        let mut probes = Vec::new();
+        let mut cursor = buffer.as_ptr();
+        let end = buffer.as_ptr().add(buffer.len());
+        for _ in 0..256 {
+            if cursor.is_null() || cursor >= end {
+                break;
+            }
+            let next = *(cursor.add(8) as *const *const u8);
+            let friendly = *(cursor.add(72) as *const *const u16);
+            let if_type = *(cursor.add(100) as *const u32);
+            let mut ipv6 = Vec::new();
+            let mut unicast = *(cursor.add(24) as *const *const u8);
+            for _ in 0..64 {
+                if unicast.is_null() {
+                    break;
+                }
+                let sockaddr = *(unicast.add(16) as *const *const u8);
+                let sock_len = *(unicast.add(24) as *const i32);
+                if !sockaddr.is_null() && sock_len >= 28 {
+                    let family = *(sockaddr as *const u16);
+                    if family == 23 {
+                        let mut addr = [0u8; 16];
+                        std::ptr::copy_nonoverlapping(sockaddr.add(8), addr.as_mut_ptr(), 16);
+                        ipv6.push(addr);
+                    }
+                }
+                unicast = *(unicast.add(8) as *const *const u8);
+            }
+            let alias = if friendly.is_null() {
+                String::new()
+            } else {
+                let mut chars = Vec::new();
+                let mut index = 0usize;
+                while index < 256 {
+                    let ch = *friendly.add(index);
+                    if ch == 0 {
+                        break;
+                    }
+                    chars.push(ch);
+                    index += 1;
+                }
+                String::from_utf16_lossy(&chars)
+            };
+            probes.push(AdapterV6Probe {
+                alias,
+                if_type,
+                tunnel: false,
+                ipv6,
+            });
+            if next.is_null() {
+                break;
+            }
+            cursor = next;
+        }
+        let (status, aliases) = summarize_physical_ipv6(&probes);
+        (status.to_string(), aliases)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classifies_readonly_env_signals_without_guessing() {
+        assert_eq!(classify_location_consent(Some("Allow"), None), "allow");
+        assert_eq!(classify_location_consent(Some("Allow"), Some("Deny")), "deny");
+        assert_eq!(classify_location_consent(None, Some(" ")), "unknown");
+        assert_eq!(classify_auto_timezone(Some(2)), "enabled");
+        assert_eq!(classify_auto_timezone(Some(4)), "disabled");
+        assert_eq!(classify_auto_timezone(None), "unknown");
+        assert!(is_global_unicast_ipv6(&[0x20, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]));
+        assert!(!is_global_unicast_ipv6(&[0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]));
+        assert!(!is_global_unicast_ipv6(&[0xfc, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]));
+        let (status, aliases) = summarize_physical_ipv6(&[
+            AdapterV6Probe {
+                alias: "LayTun".to_string(),
+                if_type: 6,
+                tunnel: false,
+                ipv6: vec![[0x20, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]],
+            },
+            AdapterV6Probe {
+                alias: "Ethernet".to_string(),
+                if_type: 6,
+                tunnel: false,
+                ipv6: vec![[0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]],
+            },
+        ]);
+        assert_eq!(status, "absent");
+        assert!(aliases.is_empty());
+        let (present, names) = summarize_physical_ipv6(&[AdapterV6Probe {
+            alias: "Wi-Fi".to_string(),
+            if_type: 71,
+            tunnel: false,
+            ipv6: vec![[0x20, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8]],
+        }]);
+        assert_eq!(present, "present");
+        assert_eq!(names, vec!["Wi-Fi".to_string()]);
+    }
 
     #[test]
     fn validates_windows_timezone_safely() {

@@ -97,17 +97,39 @@ export async function waitForClashApiReady(timeoutMs = 15000): Promise<boolean> 
 export async function switchClashOutbound(
   targetTag: string,
   selectorGroup = "proxy",
+  signal?: AbortSignal,
 ): Promise<void> {
   const res = await clashFetch(
     `${CLASH_HTTP_BASE}/proxies/${encodeURIComponent(selectorGroup)}`,
     {
       method: "PUT",
+      signal,
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ name: targetTag }),
     },
   );
   if (!res.ok) {
     throw new Error(`切换节点失败 (HTTP ${res.status})`);
+  }
+}
+
+/**
+ * 读取选择组当前出站。超时后用来核对切换是否已经落地；读不到时返回 null，调用方不得自行猜测。
+ */
+export async function queryClashSelectorNow(
+  selectorGroup = "proxy",
+  signal?: AbortSignal,
+): Promise<string | null> {
+  try {
+    const res = await clashFetch(
+      `${CLASH_HTTP_BASE}/proxies/${encodeURIComponent(selectorGroup)}`,
+      { signal },
+    );
+    if (!res.ok) return null;
+    const data = (await res.json()) as { now?: unknown };
+    return typeof data.now === "string" && data.now.trim() ? data.now : null;
+  } catch {
+    return null;
   }
 }
 
@@ -173,22 +195,39 @@ export async function fetchConnectionsSnapshot(): Promise<{
 async function singleHttp204Probe(
   nodeTag: string,
   timeout: number,
+  signal?: AbortSignal,
 ): Promise<number> {
+  if (signal?.aborted) {
+    const abortErr = new Error("测速已取消");
+    abortErr.name = "AbortError";
+    throw abortErr;
+  }
+
   const url = `${CLASH_HTTP_BASE}/proxies/${encodeURIComponent(
     nodeTag,
   )}/delay?url=${encodeURIComponent(GENERATE_204_URL)}&timeout=${timeout}`;
 
+  const ctrl = new AbortController();
+  const onParentAbort = () => ctrl.abort();
+  signal?.addEventListener("abort", onParentAbort, { once: true });
+  const timer = setTimeout(() => ctrl.abort(), timeout + 800);
+
   try {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), timeout + 800);
     const res = await clashFetch(url, { signal: ctrl.signal });
-    clearTimeout(timer);
     if (!res.ok) return -1;
     const data = (await res.json()) as { delay?: number };
     return typeof data.delay === "number" && data.delay > 0 ? data.delay : -1;
   } catch (err) {
     if (err instanceof ClashUnauthorizedError) throw err;
+    if (signal?.aborted) {
+      const abortErr = new Error("测速已取消");
+      abortErr.name = "AbortError";
+      throw abortErr;
+    }
     return -1;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", onParentAbort);
   }
 }
 
@@ -200,8 +239,9 @@ async function singleHttp204Probe(
 export async function measureNodeHttp204Delay(
   nodeTag: string,
   timeout = 5000,
+  signal?: AbortSignal,
 ): Promise<number> {
-  return singleHttp204Probe(nodeTag, timeout);
+  return singleHttp204Probe(nodeTag, timeout, signal);
 }
 
 /**

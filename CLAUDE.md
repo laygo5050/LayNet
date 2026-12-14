@@ -6,7 +6,7 @@
 - **全局唯一标识 (`identifier`)**: `com.lay00.net`
 - **Sidecar 内核名**: `laynet-core`（对应 `src-tauri/binaries/laynet-core-x86_64-pc-windows-msvc.exe`，与系统其他 `sing-box.exe` 进程彻底隔离）
 - **TUN 驱动动态库**: `wintun.dll`（存放于 `src-tauri/binaries/wintun.dll`，通过 `bundle.resources` 及运行时同目录部署确保 `laynet-core` 直接加载）
-- **Windows 提权服务名**: `LayNetService`
+- **Windows 提权计划任务名**: `LayNetService`（登录时以 `HighestAvailable` 启动 `laynet.exe --silent`，不是常驻服务）
 - **TUN 虚拟网卡名 (`interface_name`)**: `LayTun`
 - **基础栈**: Tauri v2 + Rust 1.98 + Vite 8 + React 19 + TypeScript 6 + Tailwind CSS v4 + `lucide-react` + `zustand`
 
@@ -30,9 +30,10 @@
   2. 通过 `tauri-plugin-shell` Sidecar 或受控进程（`CREATE_NO_WINDOW` 无黑框）启停 `laynet-core`。
   3. 使用 Win32 API / 注册表开关 Windows 系统代理（默认 `127.0.0.1:7890`）并调用 `InternetSetOptionW` 立即生效。
   4. 单实例锁（`tauri-plugin-single-instance`，唤醒已有窗口）。
-  5. 开机自启（`tauri-plugin-autostart`，传入 `--silent` 参数静默缩进托盘并恢复上次连接状态）。
+  5. 开机自启只有一个开关。可执行文件在 `%ProgramFiles%`、`%ProgramFiles(x86)%` 或 `%ProgramW6432%` 下且当前进程已提权时，用 `schtasks /Create /TN LayNetService /XML /F` 创建登录计划任务（`HighestAvailable`，动作 `laynet.exe --silent`）并关闭 Run 项；未提权、便携版或不在这些目录时只写 Run 项。启动自检只在已提权且开了 TUN 时把单独的 Run 项迁到计划任务；两者同时存在则关掉 Run 项。关闭时两边都移除；未提权删除任务走一次 `runas`，取消或失败则开关保持开启。自检失败不阻断冷启动。
   6. 系统托盘（Tray）三态图标切换与右键快捷菜单同步。
-  7. Windows 管理员权限检测、UAC 提权拉起与 `LayNetService` 服务辅助能力。
+  7. Windows 管理员权限检测、UAC 提权拉起与 `LayNetService` 登录提权计划任务。
+  8. 断网保护的动态 WFP 过滤器（进程结束即消失）以及只读系统信息（显示语言、区域、定位、自动时区、物理网卡是否有公网 IPv6，不输出地址）。
 
 ---
 
@@ -60,7 +61,7 @@
 
 4. **桌面生存套件**
    - 点击窗口右上角 `×` 隐藏至系统托盘（不退出进程）。
-   - 托盘图标区分「未连接 / 系统代理 / TUN 开启」三种状态；右键菜单支持开关连接、切系统代理/TUN、切分流模式、复制终端命令与彻底退出。
+   - 托盘图标区分「未连接 / 系统代理 / TUN 开启」三种状态；拦截中沿用未连接图标，文字为「未连接 · 断网保护拦截中」。右键菜单支持开关连接、切系统代理/TUN、切分流模式、复制终端命令、解除断网保护与彻底退出。锁定出口时直连项置灰。
    - 支持 `--silent` 参数开机静默驻留托盘并恢复上次连接状态。
    - 设置页下半区内置实时连接分流表（`ws://127.0.0.1:9090/connections`）与内核日志面板（`/logs`），直观展示「进程/域名 → 命中规则 → 直连或节点」。
 
@@ -71,6 +72,7 @@
 1. **退出/崩溃/冷启动防断网守卫**
    - 在正常退出、Rust `PanicHook`、窗口退出事件中，强制重置 Windows 注册表系统代理（调用 `InternetSetOptionW` 立即刷新）并清理 `laynet-core` 子进程。
    - 每次 `LayNet` 冷启动尚未连接时，主动执行一次残留系统代理复位与孤儿 `laynet-core` 进程清理，杜绝异常断电或强杀后浏览器断网。
+   - 开启断网保护后，内核不在时保持拦截而不是恢复直连，LayNet 退出时仍然解除。`leakGuard` 与 `exitLock` 默认关闭；关闭时行为与未加这两项之前一致。
 
 2. **双路防污染 DNS 固化内置（严格遵循 `sing-box v1.15+` 规范）**
    - 严禁使用已废弃的旧版字符串 `address` 或 `geoip`/`geosite` 字段！必须使用新版带 `type` 的 `dns.servers`：

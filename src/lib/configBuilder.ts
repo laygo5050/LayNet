@@ -353,6 +353,154 @@ export function buildProcessPathRegexes(processNames: string[]): string[] {
   return regexes;
 }
 
+export type CustomRuleKind =
+  | "domain"
+  | "domain_suffix"
+  | "domain_keyword"
+  | "ip_cidr"
+  | "process";
+
+export interface ParsedCustomRuleEntry {
+  kind: CustomRuleKind;
+  value: string;
+  lineNumber: number;
+  rawLine: string;
+}
+
+function extractProcessBasename(rawProc: string): string {
+  const parts = rawProc.split(/[\\/]/);
+  return parts[parts.length - 1]?.trim() ?? "";
+}
+
+/**
+ * 按行解析自定义规则并保留过滤空行与注释前的 1-based 原始行号与原文。
+ * 纯函数供配置生成（parseCustomRuleLines）与保存前冲突分析共用。
+ */
+export function parseCustomRuleEntries(text: string): ParsedCustomRuleEntry[] {
+  const entries: ParsedCustomRuleEntry[] = [];
+  const rawLines = text.split(/\r?\n/);
+
+  for (let idx = 0; idx < rawLines.length; idx++) {
+    const lineNumber = idx + 1;
+    const rawLine = rawLines[idx] ?? "";
+    const raw = rawLine.trim().replace(/^-\s+/, "").trim();
+    if (!raw || raw.startsWith("#") || raw.startsWith("//")) {
+      continue;
+    }
+
+    // 兼容 Clash 风格逗号规则，如 DOMAIN-SUFFIX,openai.com,Proxy 或 IP-CIDR,1.1.1.1/32,no-resolve
+    const clashMatch = raw.match(
+      /^(DOMAIN-SUFFIX|DOMAIN-KEYWORD|DOMAIN|IP-CIDR6|IP-CIDR|PROCESS-NAME|DST-PORT|SRC-PORT|GEOIP|GEOSITE|MATCH)\s*,\s*([^,]*)(?:,.*)?$/i,
+    );
+    if (clashMatch) {
+      const cKind = clashMatch[1]!.toUpperCase();
+      const cBody = clashMatch[2]!.trim();
+      if (!cBody) continue;
+      if (cKind === "PROCESS-NAME") {
+        const procName = extractProcessBasename(cBody);
+        if (procName) {
+          entries.push({ kind: "process", value: procName, lineNumber, rawLine: raw });
+        }
+      } else if (cKind === "IP-CIDR" || cKind === "IP-CIDR6") {
+        const cidr = parseIpOrCidr(cBody);
+        if (cidr && cidr !== "invalid") {
+          entries.push({ kind: "ip_cidr", value: cidr, lineNumber, rawLine: raw });
+        }
+      } else if (cKind === "DOMAIN-KEYWORD") {
+        const kw = cBody.toLowerCase();
+        if (kw && !kw.includes(" ") && !kw.includes(",")) {
+          entries.push({ kind: "domain_keyword", value: kw, lineNumber, rawLine: raw });
+        }
+      } else if (cKind === "DOMAIN") {
+        const dom = normalizeDomainToken(cBody);
+        if (isValidDomainToken(dom)) {
+          entries.push({ kind: "domain", value: dom, lineNumber, rawLine: raw });
+        }
+      } else if (cKind === "DOMAIN-SUFFIX") {
+        const dom = normalizeDomainToken(cBody);
+        if (isValidDomainToken(dom)) {
+          entries.push({ kind: "domain_suffix", value: dom, lineNumber, rawLine: raw });
+        }
+      }
+      // 其余不支持的 Clash 规则类型（如 DST-PORT/MATCH）安全忽略，绝不误当作域名后缀
+      continue;
+    }
+
+    const prefixMatch = raw.match(
+      /^(full|domain|suffix|domain_suffix|keyword|domain_keyword|ip|cidr|ip-cidr|ip_cidr|process):(.+)$/i,
+    );
+    if (prefixMatch) {
+      const kind = prefixMatch[1]!.toLowerCase();
+      const body = prefixMatch[2]!.trim();
+      if (!body) continue;
+
+      if (kind === "process") {
+        const procName = extractProcessBasename(body);
+        if (procName) {
+          entries.push({ kind: "process", value: procName, lineNumber, rawLine: raw });
+        }
+        continue;
+      }
+      if (kind === "ip" || kind === "cidr" || kind === "ip-cidr" || kind === "ip_cidr") {
+        const cidr = parseIpOrCidr(body);
+        if (cidr && cidr !== "invalid") {
+          entries.push({ kind: "ip_cidr", value: cidr, lineNumber, rawLine: raw });
+        }
+        continue;
+      }
+      if (kind === "keyword" || kind === "domain_keyword") {
+        const kw = body.toLowerCase();
+        if (kw && !kw.includes(" ") && !kw.includes(",")) {
+          entries.push({ kind: "domain_keyword", value: kw, lineNumber, rawLine: raw });
+        }
+        continue;
+      }
+      const dom = normalizeDomainToken(body);
+      if (!isValidDomainToken(dom)) continue;
+      if (kind === "full" || kind === "domain") {
+        entries.push({ kind: "domain", value: dom, lineNumber, rawLine: raw });
+      } else {
+        entries.push({ kind: "domain_suffix", value: dom, lineNumber, rawLine: raw });
+      }
+      continue;
+    }
+
+    if (/\.exe$/i.test(raw)) {
+      const procName = extractProcessBasename(raw);
+      if (procName) {
+        entries.push({ kind: "process", value: procName, lineNumber, rawLine: raw });
+      }
+      continue;
+    }
+
+    const directCidr = parseIpOrCidr(raw);
+    if (directCidr === "invalid") {
+      continue;
+    }
+    if (directCidr) {
+      entries.push({ kind: "ip_cidr", value: directCidr, lineNumber, rawLine: raw });
+      continue;
+    }
+
+    const cleaned = normalizeDomainToken(raw);
+    if (!cleaned) continue;
+
+    // 处理类似 http://192.168.1.10:8080/api 或 http://[2606:4700::1]/ 的 IP URL
+    const hostCidr = parseIpOrCidr(cleaned);
+    if (hostCidr === "invalid") continue;
+    if (hostCidr) {
+      entries.push({ kind: "ip_cidr", value: hostCidr, lineNumber, rawLine: raw });
+      continue;
+    }
+
+    if (isValidDomainToken(cleaned)) {
+      entries.push({ kind: "domain_suffix", value: cleaned, lineNumber, rawLine: raw });
+    }
+  }
+
+  return entries;
+}
+
 /**
  * 解析多行自定义规则文本：
  * - 兼容 Clash 逗号规则（`DOMAIN-SUFFIX,xxx`、`DOMAIN,xxx`、`DOMAIN-KEYWORD,xxx`、`IP-CIDR,xxx`、`PROCESS-NAME,xxx`）
@@ -370,108 +518,21 @@ export function parseCustomRuleLines(text: string): ParsedCustomRuleGroup {
   const processList: string[] = [];
   const seenProcessLower = new Set<string>();
 
-  const addProcess = (rawProc: string) => {
-    const parts = rawProc.split(/[\\/]/);
-    const procName = parts[parts.length - 1]?.trim();
-    if (!procName) return;
-    const lower = procName.toLowerCase();
-    if (seenProcessLower.has(lower)) return;
-    seenProcessLower.add(lower);
-    processList.push(procName);
-  };
-
-  const lines = text
-    .split(/\r?\n/)
-    .map((l) => l.trim().replace(/^-\s+/, "").trim())
-    .filter((l) => l && !l.startsWith("#") && !l.startsWith("//"));
-
-  for (const raw of lines) {
-    // 兼容 Clash 风格逗号规则，如 DOMAIN-SUFFIX,openai.com,Proxy 或 IP-CIDR,1.1.1.1/32,no-resolve
-    const clashMatch = raw.match(
-      /^(DOMAIN-SUFFIX|DOMAIN-KEYWORD|DOMAIN|IP-CIDR6|IP-CIDR|PROCESS-NAME|DST-PORT|SRC-PORT|GEOIP|GEOSITE|MATCH)\s*,\s*([^,]*)(?:,.*)?$/i,
-    );
-    if (clashMatch) {
-      const cKind = clashMatch[1]!.toUpperCase();
-      const cBody = clashMatch[2]!.trim();
-      if (!cBody) continue;
-      if (cKind === "PROCESS-NAME") {
-        addProcess(cBody);
-      } else if (cKind === "IP-CIDR" || cKind === "IP-CIDR6") {
-        const cidr = parseIpOrCidr(cBody);
-        if (cidr && cidr !== "invalid") ipCidrSet.add(cidr);
-      } else if (cKind === "DOMAIN-KEYWORD") {
-        const kw = cBody.toLowerCase();
-        if (kw && !kw.includes(" ") && !kw.includes(",")) domainKeywordSet.add(kw);
-      } else if (cKind === "DOMAIN") {
-        const dom = normalizeDomainToken(cBody);
-        if (isValidDomainToken(dom)) exactDomainSet.add(dom);
-      } else if (cKind === "DOMAIN-SUFFIX") {
-        const dom = normalizeDomainToken(cBody);
-        if (isValidDomainToken(dom)) domainSuffixSet.add(dom);
+  for (const entry of parseCustomRuleEntries(text)) {
+    if (entry.kind === "process") {
+      const lower = entry.value.toLowerCase();
+      if (!seenProcessLower.has(lower)) {
+        seenProcessLower.add(lower);
+        processList.push(entry.value);
       }
-      // 其余不支持的 Clash 规则类型（如 DST-PORT/MATCH）安全忽略，绝不误当作域名后缀
-      continue;
-    }
-
-    const prefixMatch = raw.match(
-      /^(full|domain|suffix|domain_suffix|keyword|domain_keyword|ip|cidr|ip-cidr|ip_cidr|process):(.+)$/i,
-    );
-    if (prefixMatch) {
-      const kind = prefixMatch[1]!.toLowerCase();
-      const body = prefixMatch[2]!.trim();
-      if (!body) continue;
-
-      if (kind === "process") {
-        addProcess(body);
-        continue;
-      }
-      if (kind === "ip" || kind === "cidr" || kind === "ip-cidr" || kind === "ip_cidr") {
-        const cidr = parseIpOrCidr(body);
-        if (cidr && cidr !== "invalid") ipCidrSet.add(cidr);
-        continue;
-      }
-      if (kind === "keyword" || kind === "domain_keyword") {
-        const kw = body.toLowerCase();
-        if (kw && !kw.includes(" ") && !kw.includes(",")) domainKeywordSet.add(kw);
-        continue;
-      }
-      const dom = normalizeDomainToken(body);
-      if (!isValidDomainToken(dom)) continue;
-      if (kind === "full" || kind === "domain") {
-        exactDomainSet.add(dom);
-      } else {
-        domainSuffixSet.add(dom);
-      }
-      continue;
-    }
-
-    if (/\.exe$/i.test(raw)) {
-      addProcess(raw);
-      continue;
-    }
-
-    const directCidr = parseIpOrCidr(raw);
-    if (directCidr === "invalid") {
-      continue;
-    }
-    if (directCidr) {
-      ipCidrSet.add(directCidr);
-      continue;
-    }
-
-    const cleaned = normalizeDomainToken(raw);
-    if (!cleaned) continue;
-
-    // 处理类似 http://192.168.1.10:8080/api 或 http://[2606:4700::1]/ 的 IP URL
-    const hostCidr = parseIpOrCidr(cleaned);
-    if (hostCidr === "invalid") continue;
-    if (hostCidr) {
-      ipCidrSet.add(hostCidr);
-      continue;
-    }
-
-    if (isValidDomainToken(cleaned)) {
-      domainSuffixSet.add(cleaned);
+    } else if (entry.kind === "ip_cidr") {
+      ipCidrSet.add(entry.value);
+    } else if (entry.kind === "domain_keyword") {
+      domainKeywordSet.add(entry.value);
+    } else if (entry.kind === "domain") {
+      exactDomainSet.add(entry.value);
+    } else if (entry.kind === "domain_suffix") {
+      domainSuffixSet.add(entry.value);
     }
   }
 
@@ -912,6 +973,9 @@ export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<strin
   ];
 
   if (input.tunMode) {
+    // IPv6 拦截是隐式的：依赖 strict_route=true 且 address 不包含 IPv6。
+    // 改其中任何一项时，必须同时改 P0-1 的 WFP 过滤器（按本地 IPv4 网段放行）
+    // 和 egressGuard 回归测试，否则 TUN 下的 IPv6 会在内核不在时漏出。
     inbounds.push({
       type: "tun",
       tag: "tun-in",

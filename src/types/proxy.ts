@@ -178,12 +178,24 @@ export interface CoreApplyRequest {
   activeNode?: string | null;
   selectedOutboundTag?: string | null;
   allowRollback: boolean;
+  /** 断网保护偏好。缺省视为关闭。 */
+  leakGuard?: boolean;
+  /** 锁定出口。缺省视为关闭。 */
+  exitLock?: boolean;
 }
 
 export interface CoreApplyResult {
   status: "applied" | "rolled_back" | "failed" | "cancelled" | "superseded";
   configPath?: string | null;
-  failureStage?: "precheck" | "startup" | "readiness" | "proxy" | "rollback" | null;
+  failureStage?:
+    | "precheck"
+    | "startup"
+    | "readiness"
+    | "proxy"
+    | "rollback"
+    | "leak_guard"
+    | "exit_lock"
+    | null;
   error?: string | null;
   rollbackError?: string | null;
   runningAfter: boolean;
@@ -196,6 +208,16 @@ export interface SystemEnvInfo {
   geoCountryCode?: string | null;
   localeName?: string | null;
   detectedBrowser: string | null;
+  /** Windows 显示语言。读不到则为空，页面标为未知。 */
+  displayLanguages?: string[];
+  systemLocaleName?: string | null;
+  ansiCodePage?: number | null;
+  locationConsent?: "allow" | "deny" | "unknown";
+  autoTimezone?: "enabled" | "disabled" | "unknown";
+  /** 物理网卡是否有公网 IPv6。不含地址。 */
+  physicalIpv6?: "present" | "absent" | "unknown";
+  /** 仅界面展示。诊断报告不得带出别名。 */
+  physicalIpv6Aliases?: string[];
 }
 
 export interface SystemEnvBackup {
@@ -207,6 +229,50 @@ export interface SystemEnvBackup {
   savedAt: number;
 }
 
+export type PolicyStatus = "enabled" | "disabled" | "pending_apply";
+
+/** 配置写入的明确结果。页面和设置项共用，避免把回滚或取消说成已生效。 */
+export type ConfigMutationStatus =
+  | "applied"
+  | "saved_offline"
+  | "unchanged"
+  | "rolled_back"
+  | "failed"
+  | "cancelled"
+  | "superseded"
+  | "needs_confirmation";
+
+export type EvidenceStatus =
+  | "unverified"
+  | "checking"
+  | "matched"
+  | "mismatched"
+  | "failed"
+  | "not_applicable";
+
+export type ClockCheckStatus = "matched" | "mismatched" | "unverified";
+
+export type SelectedOutboundKind = "auto" | "direct" | "node";
+
+/**
+ * 运行中已确认配置的只读脱敏摘要（严禁包含 rawConfig、secret、节点服务器地址/凭证或原始规则文本）。
+ */
+export interface EffectivePolicySummary {
+  configVersion: number;
+  capturedAt: number;
+  routingMode: RoutingMode;
+  tunMode: boolean;
+  sysProxy: boolean;
+  dnsLeakProtection: boolean;
+  fakeIpConfigured: boolean;
+  fakeIpActive: boolean;
+  adBlockEnabled: boolean;
+  aiSuiteProxyEnabled: boolean;
+  selectedOutboundKind: SelectedOutboundKind;
+  hasForceProxyRules: boolean;
+  hasForceDirectRules: boolean;
+}
+
 export interface ProxyGeoInfo {
   ip: string;
   countryCode: string;
@@ -216,12 +282,14 @@ export interface ProxyGeoInfo {
   isp?: string;
   ianaTimezone: string;
   serverUtcMs?: number;
+  sampledAt?: number;
   provider: string;
 }
 
 export interface EnvCheckReport {
   proxyGeo: ProxyGeoInfo;
   localEnv: SystemEnvInfo;
+  sampledAt: number | null;
   effectiveIanaTimezone: string;
   targetWindowsTimezone: string | null;
   timezoneMatch: boolean;
@@ -235,10 +303,21 @@ export interface EnvCheckReport {
   acceptedLanguages: string[];
   localPrimaryLanguage: string;
   languageMatch: boolean;
+  /** null 表示显示语言未知，不把它算成不匹配。 */
+  displayLanguageMatch: boolean | null;
+  displayLanguage?: string;
+  autoTimezoneWarning: boolean;
+  systemLocaleName?: string | null;
+  ansiCodePage?: number | null;
+  locationConsent?: "allow" | "deny" | "unknown";
   clockOffsetSec: number | null;
-  clockMatch: boolean;
+  clockStatus: ClockCheckStatus;
+  /** null 表示缺少/非法服务端时间而未校验，严禁将 null 当作已匹配或需要校时 */
+  clockMatch: boolean | null;
+  clockSampledAt: number | null;
+  clockReason: string;
+  dnsPolicyStatus: PolicyStatus;
+  dnsEvidenceStatus: EvidenceStatus;
+  dnsEvidenceReason: string;
   dnsLeakProtectionEnabled: boolean;
-  score: number;
-  matchedCount: number;
-  totalCount: number;
 }

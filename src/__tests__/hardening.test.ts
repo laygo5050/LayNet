@@ -203,9 +203,16 @@ test("cold start without admin restores the pre-TUN system proxy preference", as
     });
     try {
       await app.useStore.getState().initializeApp();
-      assert.equal(applied.length, 1);
-      assert.equal(applied[0]!.tunMode, false);
-      assert.equal(applied[0]!.sysProxy, restoreSys);
+      if (restoreSys) {
+        assert.equal(applied.length, 1);
+        assert.equal(applied[0]!.tunMode, false);
+        assert.equal(applied[0]!.sysProxy, true);
+      } else {
+        // P2-2：没有可恢复的系统代理时不再启动一个什么都不接管的内核。
+        assert.equal(applied.length, 0);
+        assert.equal(app.useStore.getState().tunMode, true);
+        assert.equal(app.useStore.getState().connected, false);
+      }
       if (silent) {
         assert.match(app.useStore.getState().deferredNotice ?? "", /管理员权限/);
       }

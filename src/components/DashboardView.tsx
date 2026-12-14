@@ -13,14 +13,25 @@ import {
   Network,
   Power,
   RotateCcw,
+  ShieldAlert,
   Terminal,
   X,
 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { ELEVATED_ORPHAN_MESSAGE } from "../lib/coreConnectFailure";
 import { countCustomRules, parseCustomRuleLines } from "../lib/configBuilder";
 import { formatBytes, formatSpeed } from "../lib/formatters";
+import {
+  analyzeRoutingRuleConflicts,
+  formatRuleSourceRef,
+  type RoutingConflictAnalysisResult,
+} from "../lib/ruleConflicts";
 import { getNodeDisplayMap, resolveNodeDisplayName } from "../lib/uriParser";
-import { useAppStore } from "../store/useAppStore";
+import {
+  useAppStore,
+  visibleRulesDraft,
+  type RulesSaveConfirmation,
+} from "../store/useAppStore";
 import { useTelemetryStore } from "../store/useTelemetryStore";
 import type { RoutingMode } from "../types/proxy";
 
@@ -68,7 +79,9 @@ export function DashboardView() {
   const connecting = useAppStore((s) => s.connecting);
   const toggleConnection = useAppStore((s) => s.toggleConnection);
   const nodes = useAppStore((s) => s.nodes);
-  const selectedOutbound = useAppStore((s) => s.selectedOutbound);
+  const selectedOutbound = useAppStore((s) =>
+    s.outboundUnconfirmed ? null : s.selectedOutbound,
+  );
   const autoWinnerNode = useAppStore((s) => s.autoWinnerNode);
   const setActiveTab = useAppStore((s) => s.setActiveTab);
   const setSettingsSubTab = useAppStore((s) => s.setSettingsSubTab);
@@ -82,19 +95,39 @@ export function DashboardView() {
   const reclaimSystemProxy = useAppStore((s) => s.reclaimSystemProxy);
   const tunMode = useAppStore((s) => s.tunMode);
   const toggleTunMode = useAppStore((s) => s.toggleTunMode);
+  const elevatedOrphanBlocked = useAppStore((s) => s.elevatedOrphanBlocked);
+  const leakGuardIntercepting = useAppStore((s) => s.leakGuardIntercepting);
+  const pendingProtection = useAppStore((s) => s.pendingProtection);
+  const confirmProtection = useAppStore((s) => s.confirmProtection);
+  const cancelProtection = useAppStore((s) => s.cancelProtection);
+  const releaseLeakGuard = useAppStore((s) => s.releaseLeakGuard);
+  const connectCore = useAppStore((s) => s.connectCore);
+  const relaunchForElevatedOrphan = useAppStore(
+    (s) => s.relaunchForElevatedOrphan,
+  );
 
   const terminalShell = useAppStore((s) => s.terminalShell);
   const setTerminalShell = useAppStore((s) => s.setTerminalShell);
   const copyTerminalProxy = useAppStore((s) => s.copyTerminalProxy);
 
-  const forceProxyText = useAppStore((s) => s.forceProxyText);
+  const committedProxyText = useAppStore((s) => s.forceProxyText);
+  const committedDirectText = useAppStore((s) => s.forceDirectText);
+  const committedAiSuite = useAppStore((s) => s.aiSuiteProxyEnabled);
+  const rulesDraft = useAppStore((s) => s.rulesDraft);
   const setForceProxyText = useAppStore((s) => s.setForceProxyText);
-  const forceDirectText = useAppStore((s) => s.forceDirectText);
   const setForceDirectText = useAppStore((s) => s.setForceDirectText);
-  const aiSuiteProxyEnabled = useAppStore((s) => s.aiSuiteProxyEnabled);
   const setAiSuiteProxyEnabled = useAppStore((s) => s.setAiSuiteProxyEnabled);
   const rulesDirty = useAppStore((s) => s.rulesDirty);
   const applyCustomRules = useAppStore((s) => s.applyCustomRules);
+  const visibleRules = visibleRulesDraft({
+    rulesDraft,
+    forceProxyText: committedProxyText,
+    forceDirectText: committedDirectText,
+    aiSuiteProxyEnabled: committedAiSuite,
+  });
+  const forceProxyText = visibleRules.forceProxyText;
+  const forceDirectText = visibleRules.forceDirectText;
+  const aiSuiteProxyEnabled = visibleRules.aiSuiteProxyEnabled;
   const systemEnvBackup = useAppStore((s) => s.systemEnvBackup);
 
   const traffic = useTelemetryStore((s) => s.traffic);
@@ -102,6 +135,24 @@ export function DashboardView() {
   const connCount = useTelemetryStore((s) => s.connections.length);
 
   const [showRulesModal, setShowRulesModal] = useState(false);
+  const [pendingConflictReview, setPendingConflictReview] =
+    useState<RoutingConflictAnalysisResult | null>(null);
+  const [pendingRulesConfirmation, setPendingRulesConfirmation] =
+    useState<RulesSaveConfirmation | null>(null);
+
+  useEffect(() => {
+    if (!showRulesModal) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (pendingConflictReview) {
+        setPendingConflictReview(null);
+      } else {
+        setShowRulesModal(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [showRulesModal, pendingConflictReview]);
 
   const proxyRuleCount = useMemo(
     () => countCustomRules(parseCustomRuleLines(forceProxyText)),
@@ -118,6 +169,7 @@ export function DashboardView() {
   const displayMap = useMemo(() => getNodeDisplayMap(nodes), [nodes]);
 
   const activeNodeDisplay = useMemo(() => {
+    if (selectedOutbound === null) return "出站待确认";
     if (nodes.length === 0) return "添加节点";
     if (selectedOutbound === "auto") {
       const winnerLabel = resolveNodeDisplayName(
@@ -134,6 +186,7 @@ export function DashboardView() {
   }, [nodes, selectedOutbound, autoWinnerNode, displayMap]);
 
   const activeLatency = useMemo(() => {
+    if (selectedOutbound === null) return undefined;
     if (selectedOutbound === "auto") {
       if (!autoWinnerNode) return undefined;
       return nodes.find(
@@ -176,11 +229,53 @@ export function DashboardView() {
     { id: "direct", label: "全局直连" },
   ];
 
-  const handleSaveRules = async () => {
-    const applied = await applyCustomRules();
-    if (applied) {
+  const commitSaveRules = async (confirmation?: RulesSaveConfirmation) => {
+    const status = await applyCustomRules(confirmation);
+    if (status === "needs_confirmation") {
+      const latest = useAppStore.getState();
+      const draft = visibleRulesDraft(latest);
+      const analysis = analyzeRoutingRuleConflicts({
+        ...draft,
+        routingMode: latest.routingMode,
+        selectedOutbound: latest.selectedOutbound,
+        tunMode: latest.tunMode,
+      });
+      setPendingRulesConfirmation({
+        ...draft,
+        routingMode: latest.routingMode,
+        selectedOutbound: latest.selectedOutbound,
+        tunMode: latest.tunMode,
+      });
+      setPendingConflictReview(analysis.hasIssues ? analysis : null);
+      return;
+    }
+    if (
+      status === "applied" ||
+      status === "saved_offline" ||
+      status === "unchanged"
+    ) {
+      setPendingConflictReview(null);
+      setPendingRulesConfirmation(null);
       setShowRulesModal(false);
     }
+  };
+
+  const handleSaveRules = async () => {
+    const latest = useAppStore.getState();
+    const draft = visibleRulesDraft(latest);
+    const confirmation: RulesSaveConfirmation = {
+      ...draft,
+      routingMode: latest.routingMode,
+      selectedOutbound: latest.selectedOutbound,
+      tunMode: latest.tunMode,
+    };
+    const analysis = analyzeRoutingRuleConflicts(confirmation);
+    if (analysis.hasIssues) {
+      setPendingRulesConfirmation(confirmation);
+      setPendingConflictReview(analysis);
+      return;
+    }
+    await commitSaveRules();
   };
 
   return (
@@ -200,7 +295,7 @@ export function DashboardView() {
             <button
               type="button"
               disabled={connecting}
-              onClick={() => void toggleConnection()}
+              onClick={() => void toggleConnection("window")}
               className={`relative flex h-[78px] w-[78px] items-center justify-center rounded-full transition-all duration-200 active:scale-95 cursor-pointer ${
                 connecting
                   ? "bg-blue-500/15 text-blue-600 dark:text-blue-400"
@@ -243,6 +338,72 @@ export function DashboardView() {
               </span>
             )}
           </div>
+
+          {leakGuardIntercepting && !connected && (
+            <div className="mt-3 w-full rounded-2xl bg-rose-500/10 px-3 py-2 text-left">
+              <p className="text-[11px] leading-relaxed text-rose-800 dark:text-rose-200">
+                断网保护拦截中。除局域网外无法联网。结束 LayNet 进程即可恢复网络。
+              </p>
+              <div className="mt-2 flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => void connectCore()}
+                  className="rounded-full bg-rose-600 px-3 py-1 text-[11px] font-semibold text-white"
+                >
+                  重新连接
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void releaseLeakGuard()}
+                  className="rounded-full bg-white px-3 py-1 text-[11px] font-semibold text-rose-700 ring-1 ring-rose-200"
+                >
+                  解除保护
+                </button>
+              </div>
+            </div>
+          )}
+
+          {pendingProtection && (
+            <div className="mt-3 w-full rounded-2xl bg-amber-500/10 px-3 py-2 text-left">
+              <p className="text-[11px] leading-relaxed text-amber-900 dark:text-amber-100">
+                {pendingProtection.kind === "disconnect" && pendingProtection.armed
+                  ? "断开后可以选择继续拦截，或恢复直连。"
+                  : pendingProtection.kind === "disable-tun" && pendingProtection.armed
+                    ? "关闭后断网保护不再生效。"
+                    : "这些应用会改用本机网络，建议先退出应用。"}
+                {pendingProtection.aiHits > 0
+                  ? ` 当前有 ${pendingProtection.aiHits} 条 AI 套件连接。`
+                  : ""}
+              </p>
+              <div className="mt-2 flex flex-wrap gap-2">
+                {pendingProtection.kind === "disconnect" && pendingProtection.armed ? (
+                  <>
+                    <button type="button" onClick={() => void confirmProtection("keep")} className="rounded-full bg-amber-600 px-3 py-1 text-[11px] font-semibold text-white">保持拦截并断开</button>
+                    <button type="button" onClick={() => void confirmProtection("release")} className="rounded-full bg-white px-3 py-1 text-[11px] font-semibold text-amber-800 ring-1 ring-amber-200">恢复直连</button>
+                  </>
+                ) : (
+                  <button type="button" onClick={() => void confirmProtection("keep")} className="rounded-full bg-amber-600 px-3 py-1 text-[11px] font-semibold text-white">继续</button>
+                )}
+                <button type="button" onClick={cancelProtection} className="rounded-full px-3 py-1 text-[11px] font-semibold text-slate-600">取消</button>
+              </div>
+            </div>
+          )}
+
+          {elevatedOrphanBlocked && !connected && (
+            <div className="mt-3 w-full rounded-2xl bg-amber-500/10 px-3 py-2 text-left">
+              <p className="text-[11px] leading-relaxed text-amber-800 dark:text-amber-200">
+                {ELEVATED_ORPHAN_MESSAGE}
+              </p>
+              <button
+                type="button"
+                onClick={() => void relaunchForElevatedOrphan()}
+                className="mt-2 inline-flex items-center gap-1 rounded-full bg-amber-600 px-3 py-1 text-[11px] font-semibold text-white transition hover:bg-amber-500"
+              >
+                <ShieldAlert className="h-3 w-3" />
+                以管理员身份重启
+              </button>
+            </div>
+          )}
 
           <button
             type="button"
@@ -401,7 +562,7 @@ export function DashboardView() {
             <button
               key={m.id}
               type="button"
-              onClick={() => void setRoutingMode(m.id)}
+              onClick={() => void setRoutingMode(m.id, "window")}
               className={`rounded-full py-2 text-xs font-semibold transition-all duration-200 active:scale-[0.98] cursor-pointer ${
                 active
                   ? "bg-slate-900 text-white shadow-xs dark:bg-blue-600 dark:text-white"
@@ -456,11 +617,11 @@ export function DashboardView() {
 
         {/* TUN 模式 */}
         <div
-          onClick={() => void toggleTunMode()}
+          onClick={() => void toggleTunMode("window")}
           role="button"
           tabIndex={0}
           onKeyDown={(e) => {
-            if (e.key === "Enter" || e.key === " ") void toggleTunMode();
+            if (e.key === "Enter" || e.key === " ") void toggleTunMode("window");
           }}
           className="flex items-center justify-between rounded-[24px] bg-white px-4 py-3 shadow-[0_2px_12px_rgba(15,23,42,0.02)] ring-1 ring-black/[0.04] transition hover:ring-black/[0.08] active:scale-[0.99] dark:bg-[#14171F] dark:ring-white/[0.06] cursor-pointer"
         >
@@ -577,7 +738,7 @@ export function DashboardView() {
               <Compass className="h-3.5 w-3.5" />
             </div>
             <span className="shrink-0 text-xs font-semibold text-slate-800 dark:text-slate-100">
-              环境检测
+              网络诊断
             </span>
             {systemEnvBackup ? (
               <span className="truncate rounded-full bg-amber-500/12 px-2 py-0.5 text-[10px] font-semibold text-amber-600 dark:text-amber-400">
@@ -585,7 +746,7 @@ export function DashboardView() {
               </span>
             ) : (
               <span className="truncate text-[11px] text-slate-400">
-                全项检测与对齐
+                策略核对与本机偏好
               </span>
             )}
           </div>
@@ -597,7 +758,10 @@ export function DashboardView() {
       {/* 按需弹出的圆角自定义分流编辑窗 */}
       {showRulesModal && (
         <div
-          onClick={() => setShowRulesModal(false)}
+          onClick={() => {
+            setPendingConflictReview(null);
+            setShowRulesModal(false);
+          }}
           className="fixed inset-0 z-40 flex items-center justify-center bg-black/35 backdrop-blur-xs"
         >
           <div
@@ -607,109 +771,208 @@ export function DashboardView() {
             <div className="mb-3 flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-                  自定义分流
+                  {pendingConflictReview ? "保存前分流冲突解释" : "自定义分流"}
                 </h3>
                 <span className="text-[11px] text-slate-400">
-                  支持域名、CIDR、Clash 语法、.exe 进程（忽略大小写；非系统代理应用需开 TUN）· 直连优先
+                  {pendingConflictReview
+                    ? "不会修改或删除您的规则；确认后按现有优先级应用"
+                    : "支持域名、CIDR、Clash 语法、.exe 进程（忽略大小写；非系统代理应用需开 TUN）· 直连优先"}
                 </span>
               </div>
 
               <button
                 type="button"
-                onClick={() => setShowRulesModal(false)}
+                onClick={() => {
+                  setPendingConflictReview(null);
+                  setShowRulesModal(false);
+                }}
                 className="flex h-8 w-8 items-center justify-center rounded-full text-slate-400 hover:bg-slate-100 hover:text-slate-600 dark:hover:bg-white/[0.06] cursor-pointer"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
 
-            <div className="grid min-h-0 flex-1 grid-cols-2 gap-3">
-              <div className="flex min-h-0 flex-col rounded-[20px] bg-[#F6F7FA] p-3 dark:bg-white/[0.04]">
-                <div className="mb-2 flex items-center justify-between px-1">
-                  <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">
-                    强制代理
-                  </span>
-                  {proxyRuleCount > 0 && (
-                    <span className="rounded-full bg-blue-500/12 px-2 py-0.5 font-mono text-[10px] font-semibold text-blue-600 dark:text-blue-400">
-                      {proxyRuleCount}
-                    </span>
+            {pendingConflictReview ? (
+              <>
+                <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto pr-1 text-xs">
+                  {pendingConflictReview.modeNotes.length > 0 && (
+                    <div className="rounded-[18px] bg-amber-50 px-3.5 py-2.5 text-[11px] text-amber-900 ring-1 ring-amber-400/35 dark:bg-amber-950/35 dark:text-amber-200">
+                      <div className="font-semibold">当前模式覆盖说明</div>
+                      <ul className="mt-1 space-y-1">
+                        {pendingConflictReview.modeNotes.map((note, idx) => (
+                          <li key={idx}>• {note}</li>
+                        ))}
+                      </ul>
+                    </div>
                   )}
-                </div>
-                <textarea
-                  value={forceProxyText}
-                  onChange={(e) => setForceProxyText(e.target.value)}
-                  spellCheck={false}
-                  placeholder={"openai.com\n1.1.1.1/32\nfull:api.example.com\ncursor.exe"}
-                  className="min-h-0 flex-1 resize-none bg-transparent px-1 font-mono text-xs leading-relaxed text-slate-800 placeholder:text-slate-400/60 focus:outline-none dark:text-slate-200 dark:placeholder:text-slate-600"
-                />
-              </div>
 
-              <div className="flex min-h-0 flex-col rounded-[20px] bg-[#F6F7FA] p-3 dark:bg-white/[0.04]">
-                <div className="mb-2 flex items-center justify-between px-1">
-                  <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">
-                    强制直连
-                  </span>
-                  {directRuleCount > 0 && (
-                    <span className="rounded-full bg-emerald-500/12 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
-                      {directRuleCount}
-                    </span>
+                  {pendingConflictReview.definiteConflicts.length > 0 && (
+                    <div className="space-y-2">
+                      <div className="px-1 text-[11px] font-bold text-rose-600 dark:text-rose-400">
+                        确定重叠（{pendingConflictReview.definiteConflicts.length} 项）
+                      </div>
+                      {pendingConflictReview.definiteConflicts.map((item) => (
+                        <div
+                          key={item.id}
+                          className="rounded-[18px] bg-[#F6F7FA] p-3 ring-1 ring-black/[0.04] dark:bg-white/[0.04] dark:ring-white/[0.06]"
+                        >
+                          <div className="font-semibold text-slate-800 dark:text-slate-100">
+                            {item.summary}
+                          </div>
+                          <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                            优先规则：{formatRuleSourceRef(item.winner)}
+                          </div>
+                          <div className="mt-1 text-[11px] text-slate-600 dark:text-slate-300">
+                            连接路由：{item.routeImpact}
+                          </div>
+                          <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                            DNS 解析：{item.dnsImpact}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
                   )}
-                </div>
-                <textarea
-                  value={forceDirectText}
-                  onChange={(e) => setForceDirectText(e.target.value)}
-                  spellCheck={false}
-                  placeholder={"qq.com\n10.8.0.0/16\nkeyword:corp\nWeChat.exe"}
-                  className="min-h-0 flex-1 resize-none bg-transparent px-1 font-mono text-xs leading-relaxed text-slate-800 placeholder:text-slate-400/60 focus:outline-none dark:text-slate-200 dark:placeholder:text-slate-600"
-                />
-              </div>
-            </div>
 
-            <button
-              type="button"
-              onClick={() => setAiSuiteProxyEnabled(!aiSuiteProxyEnabled)}
-              className="mt-3 flex items-center justify-between rounded-[18px] bg-[#F6F7FA] px-3.5 py-2 text-left transition hover:bg-slate-200/60 dark:bg-white/[0.04] dark:hover:bg-white/[0.07] cursor-pointer"
-            >
-              <div className="min-w-0 pr-3">
-                <div className="text-xs font-semibold text-slate-700 dark:text-slate-200">
-                  内置 AI 套件加速
-                </div>
-                <div className="truncate text-[10px] text-slate-400">
-                  AI 核心域名强制代理防掉登录 · 专属进程访问国内直连、海外自动代理
-                </div>
-              </div>
-              <div
-                className={`h-5 w-9 shrink-0 rounded-full p-0.5 transition-colors ${
-                  aiSuiteProxyEnabled
-                    ? "bg-blue-600"
-                    : "bg-slate-200 dark:bg-white/[0.12]"
-                }`}
-              >
-                <div
-                  className={`h-4 w-4 rounded-full bg-white shadow-2xs transition-transform ${
-                    aiSuiteProxyEnabled ? "translate-x-4" : "translate-x-0"
-                  }`}
-                />
-              </div>
-            </button>
+                  {pendingConflictReview.possibleConflicts.length > 0 && (
+                    <div className="space-y-2">
+                      <div className="px-1 text-[11px] font-bold text-amber-600 dark:text-amber-400">
+                        可能重叠（{pendingConflictReview.possibleConflicts.length} 项，视运行时域名/IP 解析而定）
+                      </div>
+                      {pendingConflictReview.possibleConflicts.map((item) => (
+                        <div
+                          key={item.id}
+                          className="rounded-[18px] bg-[#F6F7FA] p-3 ring-1 ring-black/[0.04] dark:bg-white/[0.04] dark:ring-white/[0.06]"
+                        >
+                          <div className="font-semibold text-slate-800 dark:text-slate-100">
+                            {item.summary}
+                          </div>
+                          <div className="mt-1 text-[11px] text-slate-600 dark:text-slate-300">
+                            连接路由：{item.routeImpact}
+                          </div>
+                          <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                            DNS 解析：{item.dnsImpact}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
 
-            <div className="mt-3.5 flex items-center justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setShowRulesModal(false)}
-                className="rounded-full bg-slate-100 px-4 py-2 text-xs font-medium text-slate-600 transition hover:bg-slate-200/80 active:scale-95 dark:bg-white/[0.06] dark:text-slate-300 cursor-pointer"
-              >
-                关闭
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleSaveRules()}
-                className="flex items-center gap-1.5 rounded-full bg-blue-600 px-4 py-2 text-xs font-semibold text-white shadow-sm shadow-blue-600/25 transition hover:bg-blue-500 active:scale-95 cursor-pointer"
-              >
-                <Check className="h-3.5 w-3.5" />
-                <span>{rulesDirty ? "保存并生效" : "保存"}</span>
-              </button>
-            </div>
+                  <p className="px-1 text-[10px] text-slate-400">
+                    {pendingConflictReview.disclaimer}
+                  </p>
+                </div>
+
+                <div className="mt-3.5 flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setPendingConflictReview(null)}
+                    className="rounded-full bg-slate-100 px-4 py-2 text-xs font-medium text-slate-600 transition hover:bg-slate-200/80 active:scale-95 dark:bg-white/[0.06] dark:text-slate-300 cursor-pointer"
+                  >
+                    返回编辑
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void commitSaveRules(pendingRulesConfirmation ?? undefined)}
+                    className="flex items-center gap-1.5 rounded-full bg-blue-600 px-4 py-2 text-xs font-semibold text-white shadow-sm shadow-blue-600/25 transition hover:bg-blue-500 active:scale-95 cursor-pointer"
+                  >
+                    <Check className="h-3.5 w-3.5" />
+                    <span>继续应用</span>
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="grid min-h-0 flex-1 grid-cols-2 gap-3">
+                  <div className="flex min-h-0 flex-col rounded-[20px] bg-[#F6F7FA] p-3 dark:bg-white/[0.04]">
+                    <div className="mb-2 flex items-center justify-between px-1">
+                      <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                        强制代理
+                      </span>
+                      {proxyRuleCount > 0 && (
+                        <span className="rounded-full bg-blue-500/12 px-2 py-0.5 font-mono text-[10px] font-semibold text-blue-600 dark:text-blue-400">
+                          {proxyRuleCount}
+                        </span>
+                      )}
+                    </div>
+                    <textarea
+                      value={forceProxyText}
+                      onChange={(e) => setForceProxyText(e.target.value)}
+                      spellCheck={false}
+                      placeholder={"openai.com\n1.1.1.1/32\nfull:api.example.com\ncursor.exe"}
+                      className="min-h-0 flex-1 resize-none bg-transparent px-1 font-mono text-xs leading-relaxed text-slate-800 placeholder:text-slate-400/60 focus:outline-none dark:text-slate-200 dark:placeholder:text-slate-600"
+                    />
+                  </div>
+
+                  <div className="flex min-h-0 flex-col rounded-[20px] bg-[#F6F7FA] p-3 dark:bg-white/[0.04]">
+                    <div className="mb-2 flex items-center justify-between px-1">
+                      <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                        强制直连
+                      </span>
+                      {directRuleCount > 0 && (
+                        <span className="rounded-full bg-emerald-500/12 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
+                          {directRuleCount}
+                        </span>
+                      )}
+                    </div>
+                    <textarea
+                      value={forceDirectText}
+                      onChange={(e) => setForceDirectText(e.target.value)}
+                      spellCheck={false}
+                      placeholder={"qq.com\n10.8.0.0/16\nkeyword:corp\nWeChat.exe"}
+                      className="min-h-0 flex-1 resize-none bg-transparent px-1 font-mono text-xs leading-relaxed text-slate-800 placeholder:text-slate-400/60 focus:outline-none dark:text-slate-200 dark:placeholder:text-slate-600"
+                    />
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setAiSuiteProxyEnabled(!aiSuiteProxyEnabled)}
+                  className="mt-3 flex items-center justify-between rounded-[18px] bg-[#F6F7FA] px-3.5 py-2 text-left transition hover:bg-slate-200/60 dark:bg-white/[0.04] dark:hover:bg-white/[0.07] cursor-pointer"
+                >
+                  <div className="min-w-0 pr-3">
+                    <div className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                      内置 AI 套件加速
+                    </div>
+                    <div className="truncate text-[10px] text-slate-400">
+                      AI 核心域名强制代理防掉登录 · 专属进程访问国内直连、海外自动代理
+                    </div>
+                  </div>
+                  <div
+                    className={`h-5 w-9 shrink-0 rounded-full p-0.5 transition-colors ${
+                      aiSuiteProxyEnabled
+                        ? "bg-blue-600"
+                        : "bg-slate-200 dark:bg-white/[0.12]"
+                    }`}
+                  >
+                    <div
+                      className={`h-4 w-4 rounded-full bg-white shadow-2xs transition-transform ${
+                        aiSuiteProxyEnabled ? "translate-x-4" : "translate-x-0"
+                      }`}
+                    />
+                  </div>
+                </button>
+
+                <div className="mt-3.5 flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowRulesModal(false)}
+                    className="rounded-full bg-slate-100 px-4 py-2 text-xs font-medium text-slate-600 transition hover:bg-slate-200/80 active:scale-95 dark:bg-white/[0.06] dark:text-slate-300 cursor-pointer"
+                  >
+                    关闭
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleSaveRules()}
+                    className="flex items-center gap-1.5 rounded-full bg-blue-600 px-4 py-2 text-xs font-semibold text-white shadow-sm shadow-blue-600/25 transition hover:bg-blue-500 active:scale-95 cursor-pointer"
+                  >
+                    <Check className="h-3.5 w-3.5" />
+                    <span>
+                      {rulesDirty ? (connected ? "保存并生效" : "保存") : "保存"}
+                    </span>
+                  </button>
+                </div>
+              </>
+            )}
           </div>
         </div>
       )}

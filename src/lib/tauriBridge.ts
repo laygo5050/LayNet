@@ -1,10 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import {
-  disable as disableAutostart,
-  enable as enableAutostart,
-  isEnabled as isAutostartEnabled,
-} from "@tauri-apps/plugin-autostart";
+import { isEnabled as isAutostartEnabled } from "@tauri-apps/plugin-autostart";
 import {
   readText as readClipboardPlugin,
   writeText as writeClipboardPlugin,
@@ -69,9 +65,42 @@ export async function applyLayNetCoreConfig(
   return invoke<CoreApplyResult>("apply_core_config", { request });
 }
 
-export async function stopLayNetCore(): Promise<void> {
+export async function stopLayNetCore(options?: {
+  releaseGuard?: boolean;
+}): Promise<void> {
   if (!isTauriRuntime()) return;
-  await invoke("disconnect_laynet_core");
+  await invoke("disconnect_laynet_core", {
+    releaseGuard: options?.releaseGuard ?? false,
+  });
+}
+
+export async function getLeakGuardStatus(): Promise<{
+  armed: boolean;
+  intercepting: boolean;
+}> {
+  if (!isTauriRuntime()) return { armed: false, intercepting: false };
+  return invoke("get_leak_guard_status");
+}
+
+export async function setLeakGuardEnabled(enabled: boolean): Promise<{
+  armed: boolean;
+  intercepting: boolean;
+}> {
+  if (!isTauriRuntime()) return { armed: false, intercepting: false };
+  return invoke("set_leak_guard_enabled", { enabled });
+}
+
+export async function releaseLeakGuard(): Promise<{
+  armed: boolean;
+  intercepting: boolean;
+}> {
+  if (!isTauriRuntime()) return { armed: false, intercepting: false };
+  return invoke("release_leak_guard");
+}
+
+export async function showMainWindow(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("show_main_window_cmd");
 }
 
 export async function setWindowsSystemProxy(
@@ -103,11 +132,15 @@ export async function checkAdminPrivilege(): Promise<boolean> {
   return invoke<boolean>("check_admin_privilege");
 }
 
-export async function elevateForTun(): Promise<void> {
+export async function elevateForTun(options?: {
+  enableTun?: boolean;
+}): Promise<void> {
   if (!isTauriRuntime()) {
     throw new Error("非桌面环境不支持 UAC 提权");
   }
-  await invoke("elevate_for_tun");
+  await invoke("elevate_for_tun", {
+    enableTun: options?.enableTun ?? true,
+  });
 }
 
 export async function syncTrayState(payload: {
@@ -118,6 +151,8 @@ export async function syncTrayState(payload: {
   activeNode?: string;
   selectedOutboundTag?: string | null;
   terminalShell?: "powershell" | "cmd";
+  leakGuard?: boolean;
+  exitLock?: boolean;
 }): Promise<void> {
   if (!isTauriRuntime()) return;
   try {
@@ -170,22 +205,53 @@ export async function writeClipboardText(text: string): Promise<void> {
   await navigator.clipboard.writeText(text);
 }
 
+export interface AutostartState {
+  enabled: boolean;
+  scheduledTask: boolean;
+  portable: boolean;
+}
+
 export async function getAutostartStatus(): Promise<boolean> {
   if (!isTauriRuntime()) return false;
   try {
-    return await isAutostartEnabled();
+    const state = await getAutostartState();
+    return state.enabled;
   } catch {
-    return false;
+    try {
+      return await isAutostartEnabled();
+    } catch {
+      return false;
+    }
   }
+}
+
+export async function getAutostartState(): Promise<AutostartState> {
+  if (!isTauriRuntime()) {
+    return { enabled: false, scheduledTask: false, portable: false };
+  }
+  return invoke<AutostartState>("get_autostart_state");
+}
+
+export async function reconcileAutostart(tunEnabled: boolean): Promise<AutostartState> {
+  if (!isTauriRuntime()) {
+    return { enabled: false, scheduledTask: false, portable: false };
+  }
+  return invoke<AutostartState>("reconcile_autostart", { tunEnabled });
+}
+
+export async function setAutostartEnabled(
+  enabled: boolean,
+  tunEnabled: boolean,
+): Promise<AutostartState> {
+  if (!isTauriRuntime()) {
+    return { enabled, scheduledTask: false, portable: false };
+  }
+  return invoke<AutostartState>("set_autostart_enabled", { enabled, tunEnabled });
 }
 
 export async function setAutostartStatus(enable: boolean): Promise<void> {
   if (!isTauriRuntime()) return;
-  if (enable) {
-    await enableAutostart();
-  } else {
-    await disableAutostart();
-  }
+  await setAutostartEnabled(enable, false);
 }
 
 export async function subscribeTauriEvent<T>(

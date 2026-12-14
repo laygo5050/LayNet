@@ -65,6 +65,11 @@ export function SettingsView() {
   const setFakeIpEnabled = useAppStore((s) => s.setFakeIpEnabled);
   const adBlockEnabled = useAppStore((s) => s.adBlockEnabled);
   const setAdBlockEnabled = useAppStore((s) => s.setAdBlockEnabled);
+  const leakGuard = useAppStore((s) => s.leakGuard);
+  const setLeakGuard = useAppStore((s) => s.setLeakGuard);
+  const leakGuardIntercepting = useAppStore((s) => s.leakGuardIntercepting);
+  const exitLock = useAppStore((s) => s.exitLock);
+  const setExitLock = useAppStore((s) => s.setExitLock);
   const brutalDownMbps = useAppStore((s) => s.brutalDownMbps);
   const brutalUpMbps = useAppStore((s) => s.brutalUpMbps);
   const hy2BbrProfile = useAppStore((s) => s.hy2BbrProfile);
@@ -299,6 +304,44 @@ export function SettingsView() {
           ) : (
             <ShieldAlert className="h-4 w-4 shrink-0 text-amber-500" />
           )}
+        </button>
+
+        <button
+          type="button"
+          onClick={() => void setLeakGuard(!leakGuard)}
+          title="仅 TUN 模式生效。拦截中时除局域网外无法联网。结束 LayNet 进程即可恢复网络。"
+          className="flex items-center justify-between rounded-[22px] bg-white px-3.5 py-2.5 text-left ring-1 ring-black/[0.04] transition hover:ring-black/[0.08] active:scale-[0.99] dark:bg-[#14171F] dark:ring-white/[0.06] cursor-pointer"
+        >
+          <span className="text-xs font-semibold text-slate-800 dark:text-slate-100">
+            断网保护
+            {!tunMode && (
+              <span className="mt-0.5 block text-[10px] font-medium text-slate-400">
+                未生效（需 TUN 模式）
+              </span>
+            )}
+            {leakGuardIntercepting && (
+              <span className="mt-0.5 block text-[10px] font-medium text-rose-500">
+                拦截中
+              </span>
+            )}
+          </span>
+          <div className={`h-5 w-9 shrink-0 rounded-full p-0.5 ${leakGuard ? "bg-blue-600" : "bg-slate-200 dark:bg-white/[0.12]"}`}>
+            <div className={`h-4 w-4 rounded-full bg-white shadow-2xs transition-transform ${leakGuard ? "translate-x-4" : "translate-x-0"}`} />
+          </div>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => void setExitLock(!exitLock)}
+          title="锁定当前具体节点。自动择优和直连都会被拒绝，直到手动解锁。"
+          className="flex items-center justify-between rounded-[22px] bg-white px-3.5 py-2.5 text-left ring-1 ring-black/[0.04] transition hover:ring-black/[0.08] active:scale-[0.99] dark:bg-[#14171F] dark:ring-white/[0.06] cursor-pointer"
+        >
+          <span className="whitespace-nowrap text-xs font-semibold text-slate-800 dark:text-slate-100">
+            锁定出口
+          </span>
+          <div className={`h-5 w-9 shrink-0 rounded-full p-0.5 ${exitLock ? "bg-blue-600" : "bg-slate-200 dark:bg-white/[0.12]"}`}>
+            <div className={`h-4 w-4 rounded-full bg-white shadow-2xs transition-transform ${exitLock ? "translate-x-4" : "translate-x-0"}`} />
+          </div>
         </button>
       </div>
 

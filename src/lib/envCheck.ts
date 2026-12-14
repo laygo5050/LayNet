@@ -1,5 +1,9 @@
 import type {
+  ClockCheckStatus,
+  ConfigMutationStatus,
   EnvCheckReport,
+  EvidenceStatus,
+  PolicyStatus,
   ProxyGeoInfo,
   SystemEnvBackup,
   SystemEnvInfo,
@@ -298,7 +302,187 @@ export function resolveLanguageProfileForCountry(countryCode: string): {
 export interface EvaluateEnvOptions {
   overrideIanaTimezone?: string | null;
   dnsLeakProtectionEnabled?: boolean;
+  dnsPolicyStatus?: PolicyStatus;
+  dnsEvidenceStatus?: EvidenceStatus;
+  dnsEvidenceReason?: string;
+  sampledAtMs?: number;
   nowUtcMs?: number;
+}
+
+export type EnvFixMode =
+  | "fix-all"
+  | "fix-tz"
+  | "fix-geo"
+  | "fix-locale"
+  | "fix-lang"
+  | "fix-clock"
+  | "fix-dns";
+
+export interface ApplicableManualFixes {
+  needTz: boolean;
+  needGeo: boolean;
+  needLocale: boolean;
+  needLang: boolean;
+  needClock: boolean;
+  needDns: boolean;
+  hasAny: boolean;
+}
+
+export function getApplicableManualFixes(
+  report: EnvCheckReport | null,
+  mode: EnvFixMode,
+  options?: { dnsLeakProtectionEnabled?: boolean },
+): ApplicableManualFixes {
+  const dnsOff =
+    options?.dnsLeakProtectionEnabled === false ||
+    (options?.dnsLeakProtectionEnabled == null &&
+      report?.dnsPolicyStatus === "disabled");
+  const needDns =
+    (mode === "fix-dns" || mode === "fix-all") &&
+    dnsOff &&
+    (mode === "fix-dns" ||
+      report != null ||
+      options?.dnsLeakProtectionEnabled === false);
+  if (!report) {
+    return {
+      needTz: false,
+      needGeo: false,
+      needLocale: false,
+      needLang: false,
+      needClock: false,
+      needDns,
+      hasAny: needDns,
+    };
+  }
+  const needTz =
+    (mode === "fix-all" || mode === "fix-tz") &&
+    !report.timezoneMatch &&
+    Boolean(report.targetWindowsTimezone);
+  const needGeo =
+    (mode === "fix-all" || mode === "fix-geo") &&
+    !report.geoMatch &&
+    report.targetGeoId !== null;
+  const needLocale =
+    (mode === "fix-all" || mode === "fix-locale") && !report.localeMatch;
+  const needLang =
+    (mode === "fix-all" || mode === "fix-lang") && !report.languageMatch;
+  // 只有确认偏差超出 ±30s（mismatched）时才允许校时；unverified (clockMatch === null) 绝不触发校时
+  const needClock =
+    (mode === "fix-all" || mode === "fix-clock") &&
+    report.clockStatus === "mismatched";
+  return {
+    needTz,
+    needGeo,
+    needLocale,
+    needLang,
+    needClock,
+    needDns,
+    hasAny:
+      needTz || needGeo || needLocale || needLang || needClock || needDns,
+  };
+}
+
+export function describeDnsMutationToast(
+  status: ConfigMutationStatus,
+  enabling: boolean,
+): { type: "success" | "error" | "info"; message: string } {
+  switch (status) {
+    case "applied":
+      return {
+        type: "success",
+        message: enabling ? "已启用 DNS 防泄露保护" : "已关闭 DNS 防泄露保护",
+      };
+    case "saved_offline":
+      return {
+        type: "success",
+        message: enabling
+          ? "DNS 防泄露已保存，下次连接生效"
+          : "DNS 防泄露关闭已保存，下次连接生效",
+      };
+    case "unchanged":
+      return { type: "info", message: "DNS 防泄露策略没有变化" };
+    case "rolled_back":
+      return {
+        type: "error",
+        message: "DNS 防泄露未启用：配置已回滚，仍按上一生效策略运行",
+      };
+    case "failed":
+      return { type: "error", message: "DNS 防泄露未能启用" };
+    case "cancelled":
+      return { type: "info", message: "DNS 防泄露操作已取消" };
+    case "superseded":
+      return { type: "info", message: "DNS 防泄露操作已被新的配置请求取代" };
+    case "needs_confirmation":
+      return { type: "info", message: "DNS 防泄露操作未执行" };
+  }
+}
+
+export function summarizeEnvFixToast(input: {
+  mode: EnvFixMode;
+  successes: string[];
+  failures: string[];
+  fallbackSuccess?: string;
+}): { type: "success" | "error" | "info"; message: string } {
+  if (input.failures.length > 0 && input.successes.length > 0) {
+    return {
+      type: "error",
+      message: `部分操作成功（${input.successes.join("、")}），失败项：${input.failures.join("；")}`,
+    };
+  }
+  if (input.failures.length > 0) {
+    return { type: "error", message: input.failures.join("；") };
+  }
+  if (input.mode === "fix-dns" && input.successes.length === 1) {
+    return { type: "success", message: input.successes[0]! };
+  }
+  if (input.successes.length === 0) {
+    return { type: "info", message: "当前无可执行的变更项，或相关项尚未完成校验" };
+  }
+  return {
+    type: "success",
+    message: input.fallbackSuccess ?? input.successes.join("、"),
+  };
+}
+
+export interface EnvProbeCoordinator {
+  begin: (contextKey: string) => number;
+  canCommit: (seq: number, contextKey: string) => boolean;
+  invalidate: () => number;
+  currentSeq: () => number;
+  currentContextKey: () => string | null;
+}
+
+/**
+ * 为每轮异步探测分配递增序号并绑定上下文（连接态/模式/节点/自动优选/配置版本），
+ * 防止慢请求回写覆盖新请求，或在断开/切换/卸载后写入过期结论。
+ */
+export function createEnvProbeCoordinator(): EnvProbeCoordinator {
+  let activeSeq = 0;
+  let activeContextKey: string | null = null;
+  let disposed = false;
+
+  return {
+    begin(contextKey: string): number {
+      disposed = false;
+      activeSeq += 1;
+      activeContextKey = contextKey;
+      return activeSeq;
+    },
+    canCommit(seq: number, contextKey: string): boolean {
+      return !disposed && seq === activeSeq && contextKey === activeContextKey;
+    },
+    invalidate(): number {
+      activeSeq += 1;
+      activeContextKey = null;
+      return activeSeq;
+    },
+    currentSeq(): number {
+      return activeSeq;
+    },
+    currentContextKey(): string | null {
+      return activeContextKey;
+    },
+  };
 }
 
 export function createSystemEnvBackup(env: SystemEnvInfo): SystemEnvBackup {
@@ -357,33 +541,69 @@ export function evaluateEnvConsistency(
       (acc) => acc.toLowerCase() === localPrimaryNormalized.toLowerCase(),
     );
 
-  const nowUtcMs = options.nowUtcMs ?? Date.now();
+  const displayLanguageRaw = localEnv.displayLanguages?.[0]?.trim() ?? "";
+  const displayLanguageNormalized = displayLanguageRaw
+    ? normalizeLanguageTag(displayLanguageRaw)
+    : "";
+  const displayLanguageMatch =
+    displayLanguageNormalized === ""
+      ? null
+      : acceptedNormalized.some(
+          (acc) => acc.toLowerCase() === displayLanguageNormalized.toLowerCase(),
+        );
+
+  // 优先锁定样本采集时的时间戳，禁止重绘或切换参数时用当前时间重新与旧服务端时间求差
+  const sampledAt =
+    typeof proxyGeo.sampledAt === "number" && Number.isFinite(proxyGeo.sampledAt)
+      ? proxyGeo.sampledAt
+      : typeof options.sampledAtMs === "number" &&
+          Number.isFinite(options.sampledAtMs)
+        ? options.sampledAtMs
+        : typeof options.nowUtcMs === "number" &&
+            Number.isFinite(options.nowUtcMs)
+          ? options.nowUtcMs
+          : null;
+
   let clockOffsetSec: number | null = null;
-  let clockMatch = true;
+  let clockStatus: ClockCheckStatus = "unverified";
+  let clockMatch: boolean | null = null;
+  let clockSampledAt: number | null = sampledAt;
+  let clockReason =
+    "缺少或无法解析服务端 HTTP Date 响应头，未校验时钟偏差";
+
   if (
     typeof proxyGeo.serverUtcMs === "number" &&
-    Number.isFinite(proxyGeo.serverUtcMs)
+    Number.isFinite(proxyGeo.serverUtcMs) &&
+    proxyGeo.serverUtcMs > 0
   ) {
-    clockOffsetSec = Math.round((nowUtcMs - proxyGeo.serverUtcMs) / 1000);
-    clockMatch = Math.abs(clockOffsetSec) <= 30;
+    const compareNowMs = sampledAt ?? Date.now();
+    clockSampledAt = compareNowMs;
+    clockOffsetSec = Math.round((compareNowMs - proxyGeo.serverUtcMs) / 1000);
+    if (Math.abs(clockOffsetSec) <= 30) {
+      clockStatus = "matched";
+      clockMatch = true;
+      clockReason = `采样时刻本地与服务端 UTC 偏差 ${clockOffsetSec}s（在 ±30s 参考阈值内）`;
+    } else {
+      clockStatus = "mismatched";
+      clockMatch = false;
+      clockReason = `采样时刻本地与服务端 UTC 偏差 ${clockOffsetSec > 0 ? "+" : ""}${clockOffsetSec}s，超出 ±30s 参考阈值`;
+    }
   }
 
   const dnsLeakProtectionEnabled = options.dnsLeakProtectionEnabled ?? true;
-
-  const totalCount = 6;
-  const matchedCount = [
-    timezoneMatch,
-    geoMatch,
-    localeMatch,
-    languageMatch,
-    clockMatch,
-    dnsLeakProtectionEnabled,
-  ].filter(Boolean).length;
-  const score = Math.round((matchedCount / totalCount) * 100);
+  const dnsPolicyStatus: PolicyStatus =
+    options.dnsPolicyStatus ??
+    (dnsLeakProtectionEnabled ? "enabled" : "disabled");
+  const dnsEvidenceStatus: EvidenceStatus =
+    options.dnsEvidenceStatus ?? "unverified";
+  const dnsEvidenceReason =
+    options.dnsEvidenceReason ??
+    "仅已读取策略配置，尚未对实际 DNS 解析器路径完成受控验证";
 
   return {
     proxyGeo,
     localEnv,
+    sampledAt,
     effectiveIanaTimezone,
     targetWindowsTimezone,
     timezoneMatch,
@@ -397,12 +617,21 @@ export function evaluateEnvConsistency(
     acceptedLanguages: envProfile.accepted,
     localPrimaryLanguage: localPrimaryRaw || "未设置",
     languageMatch,
+    displayLanguageMatch,
+    displayLanguage: displayLanguageRaw || undefined,
+    autoTimezoneWarning: localEnv.autoTimezone === "enabled",
+    systemLocaleName: localEnv.systemLocaleName ?? null,
+    ansiCodePage: localEnv.ansiCodePage ?? null,
+    locationConsent: localEnv.locationConsent ?? "unknown",
     clockOffsetSec,
+    clockStatus,
     clockMatch,
+    clockSampledAt,
+    clockReason,
+    dnsPolicyStatus,
+    dnsEvidenceStatus,
+    dnsEvidenceReason,
     dnsLeakProtectionEnabled,
-    score,
-    matchedCount,
-    totalCount,
   };
 }
 
@@ -523,12 +752,72 @@ const GEO_PROVIDERS: ReadonlyArray<{
   { name: "ipinfo.io", url: "https://ipinfo.io/json" },
 ];
 
+export function parseCloudflareTraceCountry(body: string): string | null {
+  for (const line of body.split(/\r?\n/)) {
+    const splitAt = line.indexOf("=");
+    if (splitAt <= 0) continue;
+    const key = line.slice(0, splitAt).trim();
+    const value = line.slice(splitAt + 1).trim().toUpperCase();
+    if (key === "loc" && /^[A-Z]{2}$/.test(value)) return value;
+  }
+  return null;
+}
+
+export interface GeoCrossCheckResult {
+  status: "consistent" | "conflict" | "insufficient" | "discarded";
+  successCount: number;
+  countryCodes: string[];
+}
+
+const CLOUDFLARE_TRACE_URL = "https://www.cloudflare.com/cdn-cgi/trace";
+
+/** 手动交叉核对。不改变 probeProxyGeo 的「第一个成功即返回」。 */
+export async function crossCheckExitCountry(
+  fetcher: GeoProbeFetcher,
+  isCurrent: () => boolean = () => true,
+): Promise<GeoCrossCheckResult> {
+  const jobs = [
+    ...GEO_PROVIDERS.map(async (provider) => {
+      const raw = await fetcher(provider.url);
+      const body = typeof raw === "string" ? raw : raw.body;
+      return parseGeoProviderResponse(provider.name, body)?.countryCode ?? null;
+    }),
+    (async () => {
+      const raw = await fetcher(CLOUDFLARE_TRACE_URL);
+      const body = typeof raw === "string" ? raw : raw.body;
+      return parseCloudflareTraceCountry(body);
+    })(),
+  ];
+  const settled = await Promise.all(
+    jobs.map(async (job) => {
+      try {
+        return await job;
+      } catch {
+        return null;
+      }
+    }),
+  );
+  if (!isCurrent()) {
+    return { status: "discarded", successCount: 0, countryCodes: [] };
+  }
+  const countryCodes = settled.filter((code): code is string => Boolean(code));
+  const unique = new Set(countryCodes);
+  const status =
+    countryCodes.length < 2
+      ? "insufficient"
+      : unique.size === 1
+        ? "consistent"
+        : "conflict";
+  return { status, successCount: countryCodes.length, countryCodes };
+}
+
 export type GeoProbeFetcher = (
   url: string,
 ) => Promise<string | ProxyProbeResult>;
 
 export async function probeProxyGeo(
   fetcher: GeoProbeFetcher = fetchProxyProbe,
+  nowFn: () => number = Date.now,
 ): Promise<ProxyGeoInfo> {
   const errors: string[] = [];
   for (const p of GEO_PROVIDERS) {
@@ -538,9 +827,10 @@ export async function probeProxyGeo(
       const serverDate = typeof raw === "string" ? null : raw.serverDate;
       const parsed = parseGeoProviderResponse(p.name, body);
       if (parsed) {
-        if (serverDate) {
+        parsed.sampledAt = nowFn();
+        if (serverDate && serverDate.trim()) {
           const parsedMs = Date.parse(serverDate);
-          if (Number.isFinite(parsedMs)) {
+          if (Number.isFinite(parsedMs) && parsedMs > 0) {
             parsed.serverUtcMs = parsedMs;
           }
         }

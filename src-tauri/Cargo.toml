@@ -1,6 +1,6 @@
 [package]
 name = "laynet"
-version = "0.1.0"
+version = "0.1.1"
 description = "LayNet Modern Desktop Proxy Client"
 authors = ["LayNet"]
 edition = "2024"
@@ -25,9 +25,13 @@ serde_json = "1"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
   "Win32_Foundation",
+  "Win32_NetworkManagement_WindowsFilteringPlatform",
   "Win32_Networking_WinInet",
+  "Win32_Security",
   "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_JobObjects",
   "Win32_System_Registry",
+  "Win32_System_Rpc",
   "Win32_System_Threading",
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",

@@ -15,10 +15,21 @@ import {
   buildSingBoxConfig,
   countCustomRules,
   nodeToSingBoxOutbound,
+  parseCustomRuleEntries,
   parseCustomRuleLines,
 } from "../lib/configBuilder";
+import {
+  analyzeRoutingRuleConflicts,
+  cidrRangesIntersect,
+  domainSuffixCovers,
+} from "../lib/ruleConflicts";
 import { parseSingleShareUri } from "../lib/uriParser";
-import { createAppStore, migratePersistedState } from "../store/useAppStore";
+import {
+  createAppStore,
+  extractPersistedAppState,
+  migratePersistedState,
+  type RulesSaveConfirmation,
+} from "../store/useAppStore";
 
 test("parseCustomRuleLines parses domains, prefixes, IPv4/IPv6 CIDR, and processes accurately", () => {
   const parsed = parseCustomRuleLines(`
@@ -902,4 +913,353 @@ test("Hysteria2 supports randomized hop intervals and sing-box 1.15 bbr_profile 
   assert.equal(brutalOut.down_mbps, 100);
   assert.equal(brutalOut.up_mbps, 50);
   assert.equal("bbr_profile" in brutalOut, false);
+});
+
+test("analyzeRoutingRuleConflicts reports definite/possible overlaps with original line numbers without altering config output", () => {
+  // 1. 标签边界校验：example.org 覆盖 api.example.org，但不覆盖 badexample.org
+  assert.equal(domainSuffixCovers("example.org", "api.example.org"), true);
+  assert.equal(domainSuffixCovers("example.org", "badexample.org"), false);
+
+  // 2. CIDR 包含与不相交（IPv4 & IPv6 & 跨族）
+  assert.equal(cidrRangesIntersect("10.8.0.0/16", "10.8.1.0/24"), true);
+  assert.equal(cidrRangesIntersect("10.8.0.0/24", "10.9.0.0/24"), false);
+  assert.equal(cidrRangesIntersect("2001:db8::/32", "2001:db8:1::/48"), true);
+  assert.equal(cidrRangesIntersect("2001:db8::/48", "2001:db9::/48"), false);
+  assert.equal(cidrRangesIntersect("10.0.0.0/8", "2001:db8::/32"), false);
+
+  // 3. 空行、注释保留原始行号 + 后缀覆盖精确域名 + 进程大小写 + IPv4/IPv6 相交 + 非重叠不误报
+  const forceDirectText = [
+    "",
+    "# direct rules",
+    "suffix:example.org",
+    "wechat.exe",
+    "10.8.0.0/16",
+    "2001:db8::/32",
+    "keyword:corp",
+  ].join("\n");
+
+  const forceProxyText = [
+    "// comment 1",
+    "",
+    "full:api.example.org",
+    "badexample.org",
+    "WeChat.exe",
+    "10.8.5.0/24",
+    "10.9.0.0/24",
+    "2001:db8:abcd::1",
+    "2001:db9::/32",
+  ].join("\n");
+
+  const entries = parseCustomRuleEntries(forceDirectText);
+  assert.equal(entries[0]?.lineNumber, 3);
+  assert.equal(entries[0]?.value, "example.org");
+  assert.equal(entries[1]?.lineNumber, 4);
+
+  const node = parseSingleShareUri("trojan://demo@node.example:443#Demo");
+  assert.ok(node);
+
+  const cfgBefore = JSON.stringify(
+    buildSingBoxConfig({
+      nodes: [node],
+      selectedOutbound: node.id,
+      routingMode: "rule",
+      tunMode: true,
+      forceProxyText,
+      forceDirectText,
+      aiSuiteProxyEnabled: false,
+    }),
+  );
+
+  const analysis = analyzeRoutingRuleConflicts({
+    forceProxyText,
+    forceDirectText,
+    aiSuiteProxyEnabled: false,
+    routingMode: "rule",
+    selectedOutbound: node.id,
+    tunMode: true,
+  });
+
+  // 分析前后相同输入生成完全相同的 sing-box 配置
+  const cfgAfter = JSON.stringify(
+    buildSingBoxConfig({
+      nodes: [node],
+      selectedOutbound: node.id,
+      routingMode: "rule",
+      tunMode: true,
+      forceProxyText,
+      forceDirectText,
+      aiSuiteProxyEnabled: false,
+    }),
+  );
+  assert.equal(cfgAfter, cfgBefore);
+
+  assert.equal(analysis.hasIssues, true);
+  // suffix:example.org (line 3) vs full:api.example.org (line 3)
+  const suffixConflict = analysis.definiteConflicts.find(
+    (c) =>
+      c.category === "domain_suffix" &&
+      c.winner.value === "example.org" &&
+      c.overridden.value === "api.example.org",
+  );
+  assert.ok(suffixConflict);
+  assert.equal(suffixConflict.winner.lineNumber, 3);
+  assert.equal(suffixConflict.overridden.lineNumber, 3);
+
+  // badexample.org 不应触发冲突
+  assert.equal(
+    analysis.definiteConflicts.some((c) => c.overridden.value === "badexample.org"),
+    false,
+  );
+
+  // 进程大小写冲突 wechat.exe (line 4) vs WeChat.exe (line 5)
+  const procConflict = analysis.definiteConflicts.find(
+    (c) => c.category === "process",
+  );
+  assert.ok(procConflict);
+  assert.equal(procConflict.winner.lineNumber, 4);
+  assert.equal(procConflict.overridden.lineNumber, 5);
+
+  // IPv4 相交 (10.8.0.0/16 vs 10.8.5.0/24) 与 IPv6 相交 (2001:db8::/32 vs 2001:db8:abcd::1/128)
+  const cidrConflicts = analysis.definiteConflicts.filter(
+    (c) => c.category === "ip_cidr",
+  );
+  assert.equal(cidrConflicts.length, 2);
+  assert.ok(cidrConflicts.every((c) => c.dnsImpact.includes("不能直接推断域名的 DNS 解析路径")));
+
+  // 关键词与跨维度提示归入 possibleConflicts
+  assert.ok(analysis.possibleConflicts.some((c) => c.category === "keyword"));
+  assert.ok(analysis.possibleConflicts.some((c) => c.category === "cross_dimension"));
+  assert.ok(analysis.disclaimer.includes("不代表某条特定连接"));
+
+  // 开启内置 AI 规则时，强制直连 openai.com 会与内置 AI 域名冲突；关闭则不会
+  const aiEnabledAnalysis = analyzeRoutingRuleConflicts({
+    forceProxyText: "",
+    forceDirectText: "openai.com",
+    aiSuiteProxyEnabled: true,
+    routingMode: "rule",
+    selectedOutbound: node.id,
+  });
+  assert.ok(
+    aiEnabledAnalysis.definiteConflicts.some(
+      (c) => c.overridden.source === "builtinAi" && c.overridden.value === "openai.com",
+    ),
+  );
+
+  const aiDisabledAnalysis = analyzeRoutingRuleConflicts({
+    forceProxyText: "",
+    forceDirectText: "openai.com",
+    aiSuiteProxyEnabled: false,
+    routingMode: "rule",
+    selectedOutbound: node.id,
+  });
+  assert.equal(aiDisabledAnalysis.definiteConflicts.length, 0);
+
+  // 全局直连与选择组指向 direct 单独解释
+  const directModeAnalysis = analyzeRoutingRuleConflicts({
+    forceProxyText: "example.com",
+    forceDirectText: "",
+    aiSuiteProxyEnabled: false,
+    routingMode: "direct",
+    selectedOutbound: "direct",
+  });
+  assert.equal(directModeAnalysis.modeNotes.length, 2);
+  assert.ok(directModeAnalysis.modeNotes[0]!.includes("全局直连"));
+  assert.ok(directModeAnalysis.modeNotes[1]!.includes("指向「直连"));
+});
+
+test("unconfirmed rule drafts stay out of unrelated reloads until the same content is confirmed", async () => {
+  const node = parseSingleShareUri("trojan://demo@node.example:443#Demo");
+  assert.ok(node);
+  const applied: string[] = [];
+  const app = createAppStore({
+    storage: null,
+    createTelemetrySession: () => ({ configure: () => {}, stop: () => {} }),
+    fetchConnectionsSnapshot: async () => null,
+    queryAutoWinnerNode: async () => null,
+    syncTrayState: async () => {},
+    applyLayNetCoreConfig: async (req) => {
+      applied.push(req.configJson);
+      return { status: "applied", runningAfter: true };
+    },
+  });
+
+  try {
+    app.useStore.setState({ nodes: [node], selectedOutbound: node.id });
+    await app.useStore.getState().connectCore();
+    const before = applied.length;
+
+    app.useStore.getState().setForceDirectText("suffix:example.org");
+    app.useStore.getState().setForceProxyText("full:api.example.org");
+    assert.equal(app.useStore.getState().rulesDirty, true);
+    assert.equal(app.useStore.getState().forceProxyText, "");
+    assert.equal(app.useStore.getState().forceDirectText, "");
+
+    await app.useStore.getState().setAdBlockEnabled(false);
+    assert.equal(applied.length, before + 1);
+    assert.equal(applied.at(-1)?.includes("example.org"), false);
+    assert.equal(app.useStore.getState().rulesDirty, true);
+    assert.equal(app.useStore.getState().rulesDraft?.forceProxyText, "full:api.example.org");
+
+    const persisted = extractPersistedAppState(app.useStore.getState());
+    assert.equal(persisted.forceProxyText, "");
+    assert.equal(persisted.rulesDraft?.forceDirectText, "suffix:example.org");
+    const restored = migratePersistedState(persisted, 3);
+    assert.equal(restored.forceProxyText, "");
+    assert.equal(restored.rulesDraft?.forceProxyText, "full:api.example.org");
+
+    const blocked = await app.useStore.getState().applyCustomRules();
+    assert.equal(blocked, "needs_confirmation");
+    assert.equal(applied.length, before + 1);
+
+    const stale: RulesSaveConfirmation = {
+      forceProxyText: "full:api.example.org",
+      forceDirectText: "suffix:example.org",
+      aiSuiteProxyEnabled: true,
+      routingMode: "rule",
+      selectedOutbound: node.id,
+      tunMode: false,
+    };
+    app.useStore.getState().setForceProxyText("full:other.example");
+    assert.equal(
+      await app.useStore.getState().applyCustomRules(stale),
+      "needs_confirmation",
+    );
+    assert.equal(applied.length, before + 1);
+
+    app.useStore.getState().setForceProxyText("full:api.example.org");
+    const current = app.useStore.getState();
+    const confirmation: RulesSaveConfirmation = {
+      forceProxyText: current.rulesDraft?.forceProxyText ?? "",
+      forceDirectText: current.rulesDraft?.forceDirectText ?? "",
+      aiSuiteProxyEnabled: current.rulesDraft?.aiSuiteProxyEnabled ?? true,
+      routingMode: current.routingMode,
+      selectedOutbound: current.selectedOutbound,
+      tunMode: current.tunMode,
+    };
+    const appliedStatus = await app.useStore.getState().applyCustomRules(confirmation);
+    assert.equal(appliedStatus, "applied");
+    assert.equal(applied.length, before + 2);
+    assert.equal(applied.at(-1)?.includes("example.org"), true);
+    assert.equal(applied.at(-1)?.includes("api.example.org"), true);
+    assert.equal(app.useStore.getState().rulesDirty, false);
+    assert.equal(app.useStore.getState().forceProxyText, "full:api.example.org");
+    assert.equal(app.useStore.getState().rulesDraft, null);
+
+    await app.useStore.getState().disconnectCore();
+    app.useStore.getState().setForceDirectText("suffix:offline.example");
+    assert.equal(app.useStore.getState().rulesDirty, true);
+    const offlineBlocked = await app.useStore.getState().applyCustomRules();
+    assert.equal(offlineBlocked, "needs_confirmation");
+    assert.equal(applied.length, before + 2);
+    const offline = app.useStore.getState();
+    const offlineOk = await app.useStore.getState().applyCustomRules({
+      forceProxyText: offline.rulesDraft?.forceProxyText ?? offline.forceProxyText,
+      forceDirectText: offline.rulesDraft?.forceDirectText ?? "",
+      aiSuiteProxyEnabled: offline.rulesDraft?.aiSuiteProxyEnabled ?? true,
+      routingMode: offline.routingMode,
+      selectedOutbound: offline.selectedOutbound,
+      tunMode: offline.tunMode,
+    });
+    assert.equal(offlineOk, "saved_offline");
+    assert.match(app.useStore.getState().toasts.at(-1)?.message ?? "", /下次连接生效/);
+    assert.equal(app.useStore.getState().forceDirectText, "suffix:offline.example");
+    assert.equal(applied.length, before + 2);
+  } finally {
+    app.dispose();
+  }
+});
+
+test("setDnsLeakProtection reports rollback, offline save, cancel, and precheck without a success toast", async () => {
+  const node = parseSingleShareUri("trojan://demo@node.example:443#Demo");
+  assert.ok(node);
+  let mode: "ok" | "rollback" | "precheck" | "hang" = "ok";
+  const hangGate: {
+    release: ((status: "applied" | "cancelled") => void) | null;
+  } = { release: null };
+  const app = createAppStore({
+    storage: null,
+    createTelemetrySession: () => ({ configure: () => {}, stop: () => {} }),
+    fetchConnectionsSnapshot: async () => null,
+    queryAutoWinnerNode: async () => null,
+    syncTrayState: async () => {},
+    applyLayNetCoreConfig: () => {
+      if (mode === "hang") {
+        return new Promise((resolve) => {
+          hangGate.release = (status) =>
+            resolve({
+              status,
+              runningAfter: status === "applied",
+              failureStage: null,
+              error: null,
+              rollbackError: null,
+            });
+        });
+      }
+      if (mode === "rollback" || mode === "precheck") {
+        return Promise.resolve({
+          status: "rolled_back" as const,
+          runningAfter: true,
+          failureStage: mode === "precheck" ? ("precheck" as const) : ("readiness" as const),
+          error: "mock dns failure",
+          rollbackError: null,
+        });
+      }
+      return Promise.resolve({
+        status: "applied" as const,
+        runningAfter: true,
+        failureStage: null,
+        error: null,
+        rollbackError: null,
+      });
+    },
+  });
+
+  try {
+    assert.equal(await app.useStore.getState().setDnsLeakProtection(true), "unchanged");
+    const offline = await app.useStore.getState().setDnsLeakProtection(false);
+    assert.equal(offline, "saved_offline");
+    assert.match(app.useStore.getState().toasts.at(-1)?.message ?? "", /已保存/);
+    assert.equal(app.useStore.getState().dnsLeakProtection, false);
+    assert.equal(app.useStore.getState().effectivePolicy, null);
+
+    app.useStore.setState({ nodes: [node], selectedOutbound: node.id, dnsLeakProtection: true });
+    await app.useStore.getState().connectCore();
+    const eff = app.useStore.getState().effectivePolicy;
+    assert.equal(eff?.dnsLeakProtection, true);
+
+    mode = "rollback";
+    const rolled = await app.useStore.getState().setDnsLeakProtection(false);
+    assert.equal(rolled, "rolled_back");
+    assert.equal(app.useStore.getState().dnsLeakProtection, true);
+    assert.equal(app.useStore.getState().effectivePolicy?.dnsLeakProtection, true);
+    assert.equal(app.useStore.getState().toasts.at(-1)?.type, "error");
+    assert.doesNotMatch(app.useStore.getState().toasts.at(-1)?.message ?? "", /已开启/);
+
+    mode = "precheck";
+    const precheck = await app.useStore.getState().setDnsLeakProtection(false);
+    assert.equal(precheck, "rolled_back");
+    assert.equal(app.useStore.getState().dnsLeakProtection, true);
+    assert.equal(app.useStore.getState().effectivePolicy?.dnsLeakProtection, true);
+
+    mode = "ok";
+    const applied = await app.useStore.getState().setDnsLeakProtection(false);
+    assert.equal(applied, "applied");
+    assert.equal(app.useStore.getState().dnsLeakProtection, false);
+    assert.equal(app.useStore.getState().effectivePolicy?.dnsLeakProtection, false);
+    assert.match(app.useStore.getState().toasts.at(-1)?.message ?? "", /已关闭/);
+
+    mode = "hang";
+    const hanging = app.useStore.getState().setDnsLeakProtection(true);
+    await app.useStore.getState().disconnectCore();
+    hangGate.release?.("applied");
+    assert.equal(await hanging, "cancelled");
+    assert.equal(app.useStore.getState().connected, false);
+    assert.equal(app.useStore.getState().effectivePolicy, null);
+    assert.doesNotMatch(
+      app.useStore.getState().toasts.map((item) => item.message).join("\n"),
+      /DNS 防泄露已开启/,
+    );
+  } finally {
+    app.dispose();
+  }
 });

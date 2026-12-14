@@ -17,6 +17,10 @@ import {
 import { useEffect, useMemo, useState } from "react";
 import { formatRelativeTime, formatSubscriptionQuota } from "../lib/formatters";
 import { resolveHy2CongestionControl } from "../lib/configBuilder";
+import {
+  cardActivationShouldSwitch,
+  formatConnectionDuration,
+} from "../lib/outboundSwitchGuard";
 import { writeClipboardText } from "../lib/tauriBridge";
 import { getNodeDisplayMap, resolveNodeDisplayName } from "../lib/uriParser";
 import { useAppStore } from "../store/useAppStore";
@@ -78,11 +82,23 @@ function formatMportForDisplay(ports?: string[]): string {
 export function NodesView() {
   const nodes = useAppStore((s) => s.nodes);
   const subscriptions = useAppStore((s) => s.subscriptions);
-  const selectedOutbound = useAppStore((s) => s.selectedOutbound);
+  const selectedOutbound = useAppStore((s) =>
+    s.outboundUnconfirmed ? null : s.selectedOutbound,
+  );
+  const exitLock = useAppStore((s) => s.exitLock);
+  const lockedOutboundId = useAppStore((s) => s.selectedOutbound);
   const autoWinnerNode = useAppStore((s) => s.autoWinnerNode);
   const batchTesting = useAppStore((s) => s.batchTesting);
+  const pendingOutboundSwitch = useAppStore((s) => s.pendingOutboundSwitch);
+  const switchingOutbound = useAppStore((s) => s.switchingOutbound);
 
-  const selectOutbound = useAppStore((s) => s.selectOutbound);
+  const requestOutboundSwitch = useAppStore((s) => s.requestOutboundSwitch);
+  const confirmPendingOutboundSwitch = useAppStore(
+    (s) => s.confirmPendingOutboundSwitch,
+  );
+  const cancelPendingOutboundSwitch = useAppStore(
+    (s) => s.cancelPendingOutboundSwitch,
+  );
   const importFromClipboard = useAppStore((s) => s.importFromClipboard);
   const importRawLinks = useAppStore((s) => s.importRawLinks);
   const updateNodeConfig = useAppStore((s) => s.updateNodeConfig);
@@ -114,6 +130,17 @@ export function NodesView() {
     const timer = setTimeout(() => setConfirmClear(false), 3000);
     return () => clearTimeout(timer);
   }, [confirmClear]);
+
+  useEffect(() => {
+    if (!pendingOutboundSwitch) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        cancelPendingOutboundSwitch();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [pendingOutboundSwitch, cancelPendingOutboundSwitch]);
 
   // 节点快速编辑弹窗状态
   const [editingNode, setEditingNode] = useState<ProxyNode | null>(null);
@@ -396,13 +423,22 @@ export function NodesView() {
 
       {/* 节点卡片列表 */}
       <div className="flex-1 min-h-0 overflow-y-auto pr-0.5 space-y-2">
+        {selectedOutbound === null && (
+          <p role="status" className="px-2 text-xs text-amber-700 dark:text-amber-300">
+            正在核对内核实际出站，确认前可重新选择节点。
+          </p>
+        )}
         {/* 置顶自动选择卡片 */}
         <div
-          onClick={() => void selectOutbound("auto")}
+          onClick={() => void requestOutboundSwitch("auto")}
           role="button"
           tabIndex={0}
           onKeyDown={(e) => {
-            if (e.key === "Enter") void selectOutbound("auto");
+            if (!cardActivationShouldSwitch(e.target, e.currentTarget)) return;
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              void requestOutboundSwitch("auto");
+            }
           }}
           className={`flex items-center justify-between rounded-[22px] px-4 py-3 transition-all cursor-pointer ${
             selectedOutbound === "auto"
@@ -463,7 +499,9 @@ export function NodesView() {
             {filteredNodes.map((node) => {
               const badge = getNodeBadge(node);
               const isSelected = selectedOutbound === node.id;
+              const exitLocked = exitLock && node.id === lockedOutboundId;
               const displayName = displayMap.get(node.id) ?? node.name;
+              const lockedLabel = exitLocked ? "已锁定" : "";
 
               const latencyPill = (() => {
                 if (node.testing) {
@@ -501,11 +539,15 @@ export function NodesView() {
               return (
                 <div
                   key={node.id}
-                  onClick={() => void selectOutbound(node.id)}
+                  onClick={() => void requestOutboundSwitch(node.id)}
                   role="button"
                   tabIndex={0}
                   onKeyDown={(e) => {
-                    if (e.key === "Enter") void selectOutbound(node.id);
+                    if (!cardActivationShouldSwitch(e.target, e.currentTarget)) return;
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      void requestOutboundSwitch(node.id);
+                    }
                   }}
                   className={`group flex items-center justify-between rounded-[22px] px-4 py-3 transition-all cursor-pointer ${
                     isSelected
@@ -522,6 +564,11 @@ export function NodesView() {
                       </span>
                       <span className="truncate text-xs font-semibold text-slate-800 dark:text-slate-100">
                         {displayName}
+                        {lockedLabel && (
+                          <span className="ml-1 rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700 dark:text-amber-300">
+                            {lockedLabel}
+                          </span>
+                        )}
                       </span>
                     </div>
                     <div className="mt-1 truncate font-mono text-[10px] text-slate-400">
@@ -573,6 +620,9 @@ export function NodesView() {
                         e.stopPropagation();
                         void testSingleNodeDelay(node.id);
                       }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") e.stopPropagation();
+                      }}
                       title="测试延迟"
                       className="rounded-full px-1.5 py-1 transition hover:bg-slate-100 dark:hover:bg-white/[0.06] cursor-pointer"
                     >
@@ -584,6 +634,9 @@ export function NodesView() {
                       onClick={(e) => {
                         e.stopPropagation();
                         openEditModal(node);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") e.stopPropagation();
                       }}
                       title="编辑节点参数"
                       className="hidden h-7 w-7 items-center justify-center rounded-full text-slate-400 hover:bg-slate-100 hover:text-slate-700 group-hover:flex dark:hover:bg-white/[0.08] dark:hover:text-slate-200 cursor-pointer"
@@ -599,6 +652,9 @@ export function NodesView() {
                           .then(() => pushToast("success", "已复制链接"))
                           .catch(() => pushToast("error", "复制链接失败"));
                       }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") e.stopPropagation();
+                      }}
                       title="复制链接"
                       className="hidden h-7 w-7 items-center justify-center rounded-full text-slate-400 hover:bg-slate-100 hover:text-slate-700 group-hover:flex dark:hover:bg-white/[0.08] dark:hover:text-slate-200 cursor-pointer"
                     >
@@ -610,6 +666,9 @@ export function NodesView() {
                       onClick={(e) => {
                         e.stopPropagation();
                         void removeNode(node.id);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") e.stopPropagation();
                       }}
                       title="删除"
                       className="hidden h-7 w-7 items-center justify-center rounded-full text-slate-400 hover:bg-rose-50 hover:text-rose-500 group-hover:flex dark:hover:bg-rose-950/40 cursor-pointer"
@@ -765,6 +824,101 @@ export function NodesView() {
               >
                 <Check className="h-3.5 w-3.5" />
                 <span>保存</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 切换节点前确认可能中断的长连接 */}
+      {pendingOutboundSwitch && (
+        <div
+          onClick={() => cancelPendingOutboundSwitch()}
+          className="fixed inset-0 z-40 flex items-center justify-center bg-black/35 backdrop-blur-xs"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-[420px] rounded-[28px] bg-white p-5 shadow-2xl ring-1 ring-black/[0.05] dark:bg-[#161922] dark:ring-white/[0.08]"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                切换节点前确认
+              </h3>
+              <button
+                type="button"
+                onClick={() => cancelPendingOutboundSwitch()}
+                className="flex h-8 w-8 items-center justify-center rounded-full text-slate-400 hover:bg-slate-100 hover:text-slate-600 dark:hover:bg-white/[0.06] cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="mt-3 space-y-2 text-xs text-slate-600 dark:text-slate-300">
+              <p>
+                即将切换至{" "}
+                <span className="font-semibold text-slate-900 dark:text-white">
+                  {pendingOutboundSwitch.targetDisplayName}
+                </span>
+                。
+              </p>
+
+              <div className="rounded-[18px] bg-[#F6F7FA] p-3 text-[11px] space-y-1.5 dark:bg-white/[0.04]">
+                {!pendingOutboundSwitch.analysis.snapshotAvailable ? (
+                  <p className="font-medium text-amber-600 dark:text-amber-400">
+                    {pendingOutboundSwitch.analysis.reason}
+                  </p>
+                ) : (
+                  <>
+                    <div className="flex items-center justify-between">
+                      <span className="text-slate-400">经 proxy 选择组连接</span>
+                      <span className="font-mono font-semibold text-slate-800 dark:text-slate-100">
+                        {pendingOutboundSwitch.analysis.affectedCount} 条
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span className="text-slate-400">最长存续时间</span>
+                      <span className="font-mono font-semibold text-slate-800 dark:text-slate-100">
+                        {formatConnectionDuration(
+                          pendingOutboundSwitch.analysis.longestDurationSec,
+                        )}
+                      </span>
+                    </div>
+                    {pendingOutboundSwitch.analysis.undeterminedCount > 0 && (
+                      <div className="flex items-center justify-between text-amber-600 dark:text-amber-400">
+                        <span>无法判定归属连接</span>
+                        <span className="font-mono font-semibold">
+                          {pendingOutboundSwitch.analysis.undeterminedCount} 条
+                        </span>
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+
+              <p className="text-[11px] leading-relaxed text-slate-400">
+                当前 proxy 选择组启用了 interrupt_exist_connections，切换会中断经该选择组的现有长连接（无法无损迁移）；直连连接不受影响。
+              </p>
+            </div>
+
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={switchingOutbound}
+                onClick={() => cancelPendingOutboundSwitch()}
+                className="rounded-full bg-slate-100 px-4 py-2 text-xs font-medium text-slate-600 transition hover:bg-slate-200/80 active:scale-95 disabled:opacity-45 dark:bg-white/[0.06] dark:text-slate-300 cursor-pointer"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={switchingOutbound}
+                onClick={() => void confirmPendingOutboundSwitch()}
+                className="flex items-center gap-1.5 rounded-full bg-blue-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-blue-500 active:scale-95 disabled:opacity-45 cursor-pointer"
+              >
+                {switchingOutbound && (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                )}
+                <span>仍然切换</span>
               </button>
             </div>
           </div>

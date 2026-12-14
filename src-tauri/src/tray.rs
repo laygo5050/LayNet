@@ -10,7 +10,9 @@ use tauri::{
 use tauri_plugin_clipboard_manager::ClipboardExt;
 
 use crate::{
-    core_manager::{patch_clash_routing_mode, CoreApplyRequest, CoreManager, StopReason},
+    core_manager::{
+        headless_reconnect_request, patch_clash_routing_mode, CoreManager, StopReason,
+    },
     proxy::force_disable_system_proxy,
 };
 
@@ -31,6 +33,14 @@ pub struct TraySyncPayload {
     pub selected_outbound_tag: Option<String>,
     #[serde(default)]
     pub terminal_shell: Option<String>,
+    /// 偏好。托盘同步不能凭这个字段武装或解除。
+    #[serde(default)]
+    pub leak_guard: bool,
+    #[serde(default)]
+    pub exit_lock: bool,
+    /// 事实源在 CoreManager。前端载荷里的值会被忽略。
+    #[serde(default)]
+    pub leak_guard_armed: bool,
 }
 
 impl Default for TraySyncPayload {
@@ -43,6 +53,9 @@ impl Default for TraySyncPayload {
             active_node: None,
             selected_outbound_tag: None,
             terminal_shell: None,
+            leak_guard: false,
+            exit_lock: false,
+            leak_guard_armed: false,
         }
     }
 }
@@ -130,10 +143,14 @@ fn build_tray_menu(
     let show_item = MenuItem::with_id(app, "show", "显示 LayNet 主界面", true, None::<&str>)?;
     let sep1 = PredefinedMenuItem::separator(app)?;
 
-    let conn_label = match (&state.connected, &state.active_node) {
+    let conn_label = if !state.connected && state.leak_guard_armed {
+        "未连接 · 断网保护拦截中".to_string()
+    } else {
+        match (&state.connected, &state.active_node) {
         (true, Some(node)) if !node.is_empty() => format!("代理已连接 ({})", node),
         (true, _) => "代理已连接".to_string(),
         (false, _) => "启动代理连接".to_string(),
+        }
     };
     let toggle_connect = CheckMenuItem::with_id(
         app,
@@ -181,7 +198,7 @@ fn build_tray_menu(
         app,
         "mode-direct",
         "分流: 全局直连 (Direct)",
-        true,
+        !state.exit_lock,
         state.routing_mode == "direct",
         None::<&str>,
     )?;
@@ -195,6 +212,13 @@ fn build_tray_menu(
         None::<&str>,
     )?;
 
+    let release_guard = MenuItem::with_id(
+        app,
+        "release-leak-guard",
+        "解除断网保护",
+        state.leak_guard_armed && !state.connected,
+        None::<&str>,
+    )?;
     let sep4 = PredefinedMenuItem::separator(app)?;
     let quit_item = MenuItem::with_id(app, "quit", "彻底退出 LayNet", true, None::<&str>)?;
 
@@ -212,6 +236,7 @@ fn build_tray_menu(
             &mode_direct,
             &sep3,
             &copy_cmd,
+            &release_guard,
             &sep4,
             &quit_item,
         ],
@@ -244,22 +269,14 @@ fn handle_tray_action(app: &AppHandle, action: &str) {
             if core.is_running() || core.is_busy() {
                 let app_clone = app.clone();
                 tauri::async_runtime::spawn(async move {
-                    core.disconnect(&app_clone, false).await;
+                    core.disconnect(&app_clone, false, false).await;
                 });
             } else if let Some(saved_cfg) = CoreManager::read_saved_config(app) {
                 // 未经过前端证书指纹筛选的旧配置会在 read_saved_config 中被拒绝，并落到下方唤起窗口。
                 let snap = core.get_snapshot();
                 let app_clone = app.clone();
                 tauri::async_runtime::spawn(async move {
-                    let req = CoreApplyRequest {
-                        config_json: saved_cfg,
-                        sys_proxy: snap.sys_proxy,
-                        tun_mode: snap.tun_mode,
-                        routing_mode: snap.routing_mode,
-                        active_node: snap.active_node,
-                        selected_outbound_tag: snap.selected_outbound_tag,
-                        allow_rollback: false,
-                    };
+                    let req = headless_reconnect_request(saved_cfg, &snap);
                     match core.apply_config(&app_clone, req).await {
                         Ok(res) if res.status == "applied" => {}
                         Ok(res) if res.status == "cancelled" || res.status == "superseded" => {}
@@ -300,6 +317,10 @@ fn handle_tray_action(app: &AppHandle, action: &str) {
         }
         "mode-rule" | "mode-global" | "mode-direct" => {
             let mode = action.strip_prefix("mode-").unwrap_or("rule").to_string();
+            let core = app.state::<CoreManager>();
+            if mode == "direct" && core.get_snapshot().exit_lock {
+                return;
+            }
             let app = app.clone();
             tauri::async_runtime::spawn_blocking(move || {
                 let core = app.state::<CoreManager>();
@@ -314,6 +335,80 @@ fn handle_tray_action(app: &AppHandle, action: &str) {
         }
         _ => {}
     }
+}
+
+pub fn quit_should_prompt(armed: bool, user_initiated: bool) -> bool {
+    armed && user_initiated
+}
+
+fn finish_quit(app: &AppHandle) {
+    APP_QUITTING.store(true, Ordering::SeqCst);
+    if let Some(core) = app.try_state::<CoreManager>() {
+        core.stop_owned_processes(StopReason::Shutdown, Some(app));
+    }
+    force_disable_system_proxy();
+    app.exit(0);
+}
+
+fn request_quit(app: &AppHandle) {
+    let armed = app
+        .try_state::<CoreManager>()
+        .is_some_and(|core| core.leak_guard_armed());
+    if !quit_should_prompt(armed, true) {
+        finish_quit(app);
+        return;
+    }
+    static QUIT_PROMPT_OPEN: AtomicBool = AtomicBool::new(false);
+    if QUIT_PROMPT_OPEN.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let confirmed = confirm_release_on_quit();
+        QUIT_PROMPT_OPEN.store(false, Ordering::SeqCst);
+        if confirmed {
+            let app_for_main = app.clone();
+            let _ = app.run_on_main_thread(move || finish_quit(&app_for_main));
+        }
+    });
+}
+
+fn confirm_release_on_quit() -> bool {
+    #[cfg(windows)]
+    {
+        use std::ptr::null_mut;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO,
+        };
+        let title: Vec<u16> = "LayNet".encode_utf16().chain(std::iter::once(0)).collect();
+        let text: Vec<u16> = "退出后断网保护会解除，本机恢复直连。要退出 LayNet 吗？"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            MessageBoxW(
+                null_mut(),
+                text.as_ptr(),
+                title.as_ptr(),
+                MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
+            ) == IDYES
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn release_leak_guard_from_tray(app: &AppHandle) {
+    let Some(core) = app.try_state::<CoreManager>() else {
+        return;
+    };
+    let core = core.inner().clone();
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = core.release_leak_guard_with_app(&app);
+    });
 }
 
 pub fn init_tray(app: &AppHandle) -> tauri::Result<()> {
@@ -343,14 +438,8 @@ pub fn init_tray(app: &AppHandle) -> tauri::Result<()> {
                         let _ = app.emit("tray-action", "copied-terminal-proxy");
                     }
                 }
-                "quit" => {
-                    APP_QUITTING.store(true, Ordering::SeqCst);
-                    if let Some(core) = app.try_state::<CoreManager>() {
-                        core.stop_owned_processes(StopReason::Shutdown, Some(app));
-                    }
-                    force_disable_system_proxy();
-                    app.exit(0);
-                }
+                "quit" => request_quit(app),
+                "release-leak-guard" => release_leak_guard_from_tray(app),
                 other => {
                     handle_tray_action(app, other);
                 }
@@ -382,6 +471,8 @@ pub fn sync_tray_visuals(app: &AppHandle, payload: &TraySyncPayload) -> Result<(
         (TrayBadgeKind::SysProxy, "LayNet · 系统代理开启")
     } else if payload.connected {
         (TrayBadgeKind::SysProxy, "LayNet · 内核已连接 (仅本地端口)")
+    } else if payload.leak_guard_armed {
+        (TrayBadgeKind::Disconnected, "未连接 · 断网保护拦截中")
     } else {
         (TrayBadgeKind::Disconnected, "LayNet · 未连接")
     };

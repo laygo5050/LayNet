@@ -1,5 +1,6 @@
 mod core_manager;
 mod env_fix;
+mod leak_guard;
 mod privilege;
 mod proxy;
 mod tray;
@@ -23,7 +24,7 @@ use crate::{
     privilege::{is_admin, request_uac_relaunch, wait_for_parent_exit},
     proxy::{
         force_disable_system_proxy, get_system_proxy_enabled, get_system_proxy_state,
-        set_system_proxy, SystemProxyState,
+        release_laynet_system_proxy, set_system_proxy, SystemProxyState,
     },
     tray::{init_tray, show_main_window, sync_tray, TraySyncPayload, APP_QUITTING},
 };
@@ -56,6 +57,11 @@ pub fn portable_data_dir() -> Option<PathBuf> {
                 .flatten()
         })
         .clone()
+}
+
+/// 安装器在复制完新版文件后调用。只识别完整参数，避免误伤其它开关。
+pub fn is_release_proxy_request(args: &[String]) -> bool {
+    args.iter().any(|arg| arg == "--release-proxy")
 }
 
 /// 统一解析应用数据目录（便携模式优先 `./data`，否则回退系统 AppData\Local）
@@ -162,9 +168,128 @@ async fn apply_core_config(
 async fn disconnect_laynet_core(
     app: AppHandle,
     core: tauri::State<'_, CoreManager>,
+    release_guard: Option<bool>,
 ) -> Result<(), String> {
-    core.disconnect(&app, false).await;
+    core.disconnect(&app, false, release_guard.unwrap_or(false))
+        .await;
     Ok(())
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LeakGuardStatusDto {
+    armed: bool,
+    intercepting: bool,
+}
+
+fn leak_guard_dto(status: (bool, bool)) -> LeakGuardStatusDto {
+    LeakGuardStatusDto {
+        armed: status.0,
+        intercepting: status.1,
+    }
+}
+
+#[tauri::command]
+fn get_leak_guard_status(core: tauri::State<'_, CoreManager>) -> LeakGuardStatusDto {
+    leak_guard_dto(core.leak_guard_status())
+}
+
+#[tauri::command]
+fn set_leak_guard_enabled(
+    app: AppHandle,
+    core: tauri::State<'_, CoreManager>,
+    enabled: bool,
+) -> Result<LeakGuardStatusDto, String> {
+    core.set_leak_guard_with_app(&app, enabled)
+        .map(leak_guard_dto)
+}
+
+#[tauri::command]
+fn release_leak_guard(
+    app: AppHandle,
+    core: tauri::State<'_, CoreManager>,
+) -> Result<LeakGuardStatusDto, String> {
+    core.release_leak_guard_with_app(&app).map(leak_guard_dto)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AutostartStateDto {
+    enabled: bool,
+    scheduled_task: bool,
+    portable: bool,
+}
+
+fn autostart_dto(state: privilege::AutostartState) -> AutostartStateDto {
+    AutostartStateDto {
+        enabled: state.enabled,
+        scheduled_task: state.scheduled_task,
+        portable: state.portable,
+    }
+}
+
+fn autostart_context(
+    tun_enabled: bool,
+    user_wants_enabled: bool,
+    explicit: bool,
+) -> privilege::AutostartContext {
+    let exe = std::env::current_exe()
+        .map(|path| path.display().to_string())
+        .unwrap_or_default();
+    privilege::AutostartContext {
+        portable: portable_data_dir().is_some(),
+        is_admin: is_admin(),
+        tun_enabled,
+        user_wants_enabled,
+        explicit,
+        allow_scheduled_task: privilege::current_exe_allows_scheduled_task(&exe),
+        exe,
+        user: privilege::current_task_user(),
+    }
+}
+
+#[tauri::command]
+async fn get_autostart_state() -> Result<AutostartStateDto, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let exe = std::env::current_exe()
+            .map(|path| path.display().to_string())
+            .unwrap_or_default();
+        privilege::observed_autostart_state(
+            &privilege::WindowsAutostartExecutor,
+            portable_data_dir().is_some(),
+            privilege::current_exe_allows_scheduled_task(&exe),
+        )
+    })
+    .await
+    .map_err(|err| format!("读取开机自启状态失败: {err}"))?
+    .map(autostart_dto)
+}
+
+#[tauri::command]
+async fn reconcile_autostart(tun_enabled: bool) -> Result<AutostartStateDto, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        privilege::reconcile_autostart(
+            &privilege::WindowsAutostartExecutor,
+            &autostart_context(tun_enabled, false, false),
+        )
+    })
+    .await
+    .map_err(|err| format!("开机自启自检失败: {err}"))?
+    .map(autostart_dto)
+}
+
+#[tauri::command]
+async fn set_autostart_enabled(enabled: bool, tun_enabled: bool) -> Result<AutostartStateDto, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let ctx = autostart_context(tun_enabled, enabled, true);
+        if ctx.exe.trim().is_empty() {
+            return Err("无法确定当前程序路径".to_string());
+        }
+        privilege::apply_autostart(&privilege::WindowsAutostartExecutor, &ctx)
+    })
+    .await
+    .map_err(|err| format!("修改开机自启失败: {err}"))?
+    .map(autostart_dto)
 }
 
 #[tauri::command]
@@ -187,13 +312,23 @@ fn check_admin_privilege() -> bool {
     is_admin()
 }
 
+pub fn build_elevation_relaunch_args(pid: u32, enable_tun: bool) -> Vec<String> {
+    let mut args = Vec::with_capacity(2);
+    if enable_tun {
+        args.push("--relaunch-tun".to_string());
+    }
+    args.push(format!("--wait-pid={}", pid));
+    args
+}
+
 #[tauri::command]
-fn elevate_for_tun(app: AppHandle, core: tauri::State<'_, CoreManager>) -> Result<(), String> {
+fn elevate_for_tun(
+    app: AppHandle,
+    core: tauri::State<'_, CoreManager>,
+    enable_tun: Option<bool>,
+) -> Result<(), String> {
     let my_pid = std::process::id();
-    let launch_args = vec![
-        "--relaunch-tun".to_string(),
-        format!("--wait-pid={}", my_pid),
-    ];
+    let launch_args = build_elevation_relaunch_args(my_pid, enable_tun.unwrap_or(true));
     request_uac_relaunch(&launch_args)?;
     APP_QUITTING.store(true, Ordering::SeqCst);
     emergency_cleanup(Some(&core), Some(&app));
@@ -220,6 +355,11 @@ async fn settle_cached_core_config(
 }
 
 /// 静默启动恢复连接完成后主动销毁 WebView2 窗口，释放全部前端渲染内存
+#[tauri::command]
+fn show_main_window_cmd(app: AppHandle) {
+    show_main_window(&app);
+}
+
 #[tauri::command]
 fn release_window_to_tray(app: AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
@@ -441,6 +581,11 @@ async fn launch_localized_browser(
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let args: Vec<String> = std::env::args().collect();
+    // 必须在单实例锁、窗口和托盘之前处理。安装器用它复位代理，不能把第二次启动当成已有实例。
+    if is_release_proxy_request(&args) {
+        let _ = release_laynet_system_proxy(7890);
+        std::process::exit(0);
+    }
     let is_silent = args.iter().any(|a| a == "--silent");
     let is_relaunch_tun = args.iter().any(|a| a == "--relaunch-tun");
     let wait_pid: Option<u32> = args
@@ -448,7 +593,8 @@ pub fn run() {
         .find_map(|a| a.strip_prefix("--wait-pid="))
         .and_then(|v| v.parse::<u32>().ok());
 
-    // 若为 UAC 提权重启，精确等待旧非管理员进程完全退出并释放 single-instance 锁
+    // 若为 UAC 提权重启，精确等待旧进程退出。旧进程的 Job 句柄随进程关闭，
+    // KILL_ON_JOB_CLOSE 会结束旧内核；这里再留出端口释放时间，避免新实例抢 7890/9090。
     if let Some(pid) = wait_pid {
         wait_for_parent_exit(pid, 8000);
     } else if is_relaunch_tun {
@@ -494,6 +640,12 @@ pub fn run() {
             get_launch_context,
             apply_core_config,
             disconnect_laynet_core,
+            get_leak_guard_status,
+            set_leak_guard_enabled,
+            release_leak_guard,
+            get_autostart_state,
+            reconcile_autostart,
+            set_autostart_enabled,
             set_sys_proxy,
             get_sys_proxy_state,
             check_admin_privilege,
@@ -501,6 +653,7 @@ pub fn run() {
             sync_tray_state,
             settle_cached_core_config,
             release_window_to_tray,
+            show_main_window_cmd,
             fetch_raw_text,
             fetch_proxy_text,
             fetch_proxy_probe,
@@ -551,6 +704,38 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn release_proxy_flag_is_exact_and_does_not_start_the_shell() {
+        assert!(is_release_proxy_request(&[
+            "laynet.exe".to_string(),
+            "--release-proxy".to_string(),
+        ]));
+        assert!(!is_release_proxy_request(&[
+            "laynet.exe".to_string(),
+            "--silent".to_string(),
+        ]));
+        assert!(!is_release_proxy_request(&[
+            "laynet.exe".to_string(),
+            "--release-proxy-now".to_string(),
+        ]));
+        assert!(!is_release_proxy_request(&["--release-proxy=1".to_string()]));
+    }
+
+    #[test]
+    fn elevation_relaunch_args_only_enable_tun_when_requested() {
+        assert_eq!(
+            build_elevation_relaunch_args(4321, true),
+            vec![
+                "--relaunch-tun".to_string(),
+                "--wait-pid=4321".to_string()
+            ]
+        );
+        assert_eq!(
+            build_elevation_relaunch_args(4321, false),
+            vec!["--wait-pid=4321".to_string()]
+        );
     }
 
     #[test]

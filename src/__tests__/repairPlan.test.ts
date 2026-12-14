@@ -203,8 +203,6 @@ function createHarness(
         };
       },
       getLaunchContext: async () => ({ ...launchCtx }),
-      getAutostartStatus: async () => false,
-      setAutostartStatus: async () => {},
       releaseWindowToTray: async () => {},
       applyLayNetCoreConfig: async (req) => {
         applyCalls.push(req);
@@ -381,7 +379,7 @@ test("Item 3: precheck failure and rollback failure protect callers from false s
     app.useStore.getState().setForceProxyText("bad domain value");
     assert.equal(app.useStore.getState().rulesDirty, true);
     const rulesOk = await app.useStore.getState().applyCustomRules();
-    assert.equal(rulesOk, false);
+    assert.equal(rulesOk, "rolled_back");
     assert.equal(app.useStore.getState().connected, true);
     assert.equal(app.useStore.getState().rulesDirty, true);
     assert.equal(h.telemetryCallbacks.length, teleCountBefore); // 预检失败不中断遥测
@@ -1937,6 +1935,226 @@ test("Five-dimension overhaul: rename skips core restart, HY2 inline mport edit 
     assert.equal(app.telemetryStore.getState().logs.length, 0);
     h.emitEvent("core-stdio", "FATAL unrecoverable panic");
     assert.equal(app.telemetryStore.getState().logs.length, 1);
+  } finally {
+    app.dispose();
+  }
+});
+
+test("reverting to the original rules during save keeps that edit pending", async () => {
+  const h = createHarness();
+  const app = createAppStore(h.deps);
+  const state = app.useStore.getState;
+  try {
+    await state().importRawLinks("trojan://demo@node.example:443#Demo");
+    await state().connectCore();
+    const gate = pendingSignal();
+    h.setApplyHandler(async () => {
+      await gate.promise;
+      return { status: "applied", runningAfter: true };
+    });
+    state().setForceProxyText("full:pending.example");
+    const save = state().applyCustomRules();
+    assert.match(h.applyCalls.at(-1)!.configJson, /pending\.example/);
+    state().setForceProxyText("");
+    gate.resolve();
+    assert.equal(await save, "applied");
+    assert.equal(state().forceProxyText, "full:pending.example");
+    assert.equal(state().rulesDraft?.forceProxyText, "");
+    assert.equal(state().rulesDirty, true);
+    assert.equal(await state().applyCustomRules(), "applied");
+    assert.doesNotMatch(h.applyCalls.at(-1)!.configJson, /pending\.example/);
+    assert.equal(state().rulesDirty, false);
+    assert.equal(state().rulesDraft, null);
+  } finally {
+    app.dispose();
+  }
+});
+
+test("a core cancellation settles the owning request and restores policy without discarding edits", async () => {
+  const h = createHarness();
+  const app = createAppStore(h.deps);
+  const state = app.useStore.getState;
+  try {
+    await state().importRawLinks("trojan://demo@node.example:443#Demo");
+    await state().connectCore();
+    state().setForceProxyText("full:pending.example");
+    const version = state().effectiveConfigVersion;
+    h.setApplyHandler(() => ({ status: "superseded", runningAfter: true }));
+    assert.equal(await state().setDnsLeakProtection(false), "superseded");
+    assert.equal(state().connecting, false);
+    assert.equal(state().connected, true);
+    assert.equal(state().dnsLeakProtection, true);
+    assert.equal(state().effectivePolicy?.dnsLeakProtection, true);
+    assert.ok(state().effectiveConfigVersion > version);
+    h.setApplyHandler(() => ({ status: "cancelled", runningAfter: false }));
+    assert.equal(await state().setDnsLeakProtection(false), "cancelled");
+    assert.equal(state().connecting, false);
+    assert.equal(state().connected, false);
+    assert.equal(state().lastConnected, false);
+    assert.equal(state().effectivePolicy, null);
+    assert.equal(state().dnsLeakProtection, true);
+    assert.equal(state().rulesDraft?.forceProxyText, "full:pending.example");
+    assert.equal(state().rulesDirty, true);
+    assert.equal(h.trayUpdates.at(-1)?.connected, false);
+    await state().connectCore();
+    assert.equal(state().connecting, false);
+    assert.equal(state().connected, false);
+    h.setApplyHandler(() => ({ status: "applied", runningAfter: true }));
+    await state().connectCore();
+    assert.equal(state().connected, true);
+  } finally {
+    app.dispose();
+  }
+});
+
+test("a reload commits only the snapshot it sent and keeps drafts edited while it was in flight", async () => {
+  const h = createHarness();
+  const app = createAppStore(h.deps);
+  try {
+    await app.useStore.getState().initializeApp();
+    await app.useStore.getState().importRawLinks("trojan://demo@node.example:443#Demo");
+    await app.useStore.getState().connectCore();
+    const selected = app.useStore.getState().selectedOutbound;
+
+    const firstGate: { resolve: ((result: CoreApplyResult) => void) | null } = {
+      resolve: null,
+    };
+    h.setApplyHandler(
+      () =>
+        new Promise<CoreApplyResult>((resolve) => {
+          firstGate.resolve = resolve;
+        }),
+    );
+
+    app.useStore.getState().setForceProxyText("full:old.example");
+    const first = app.useStore.getState().applyCustomRules();
+    for (let i = 0; i < 20 && h.applyCalls.length < 2; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    assert.equal(h.applyCalls.length, 2);
+    assert.equal(h.applyCalls[1]?.configJson.includes("old.example"), true);
+
+    app.useStore.getState().setForceProxyText("full:new.example");
+    app.useStore.getState().setAiSuiteProxyEnabled(false);
+    firstGate.resolve?.({
+      status: "applied",
+      configPath: "C:\\mock\\running-config.json",
+      failureStage: null,
+      error: null,
+      rollbackError: null,
+      runningAfter: true,
+    });
+    assert.equal(await first, "applied");
+    assert.equal(app.useStore.getState().rulesDirty, true);
+    assert.equal(app.useStore.getState().effectivePolicy?.aiSuiteProxyEnabled, true);
+    assert.equal(app.useStore.getState().effectivePolicy?.hasForceProxyRules, true);
+    assert.equal(app.useStore.getState().forceProxyText, "full:old.example");
+    assert.equal(app.useStore.getState().rulesDraft?.forceProxyText, "full:new.example");
+    assert.equal(app.useStore.getState().rulesDraft?.aiSuiteProxyEnabled, false);
+    assert.doesNotMatch(
+      app.useStore.getState().toasts.at(-1)?.message ?? "",
+      /new\.example/,
+    );
+
+    h.setApplyHandler(() => ({
+      status: "applied",
+      configPath: "C:\\mock\\running-config.json",
+      failureStage: null,
+      error: null,
+      rollbackError: null,
+      runningAfter: true,
+    }));
+    const beforeSecond = h.applyCalls.length;
+    const second = await app.useStore.getState().applyCustomRules();
+    assert.equal(second, "applied");
+    assert.equal(h.applyCalls.length, beforeSecond + 1);
+    assert.equal(h.applyCalls.at(-1)?.configJson.includes("new.example"), true);
+    assert.equal(h.applyCalls.at(-1)?.configJson.includes("old.example"), false);
+    assert.equal(app.useStore.getState().rulesDirty, false);
+
+    const slowGate: { resolve: ((result: CoreApplyResult) => void) | null } = {
+      resolve: null,
+    };
+    h.setApplyHandler(
+      () =>
+        new Promise<CoreApplyResult>((resolve) => {
+          slowGate.resolve = resolve;
+        }),
+    );
+    app.useStore.getState().setForceProxyText("full:later.example");
+    const slow = app.useStore.getState().applyCustomRules();
+    for (let i = 0; i < 20 && !slowGate.resolve; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    app.useStore.getState().setForceProxyText("full:edited.example");
+    const callsAtFailure = h.applyCalls.length;
+    slowGate.resolve?.({
+      status: "rolled_back",
+      configPath: "C:\\mock\\running-config.json",
+      failureStage: "readiness",
+      error: "late failure",
+      rollbackError: null,
+      runningAfter: true,
+    });
+    assert.equal(await slow, "rolled_back");
+    assert.equal(app.useStore.getState().rulesDirty, true);
+    assert.equal(app.useStore.getState().forceProxyText, "full:new.example");
+    assert.equal(app.useStore.getState().rulesDraft?.forceProxyText, "full:edited.example");
+    assert.equal(app.useStore.getState().effectivePolicy?.hasForceProxyRules, true);
+    assert.equal(h.applyCalls.length, callsAtFailure);
+
+    h.setApplyHandler(() => ({
+      status: "applied",
+      configPath: "C:\\mock\\running-config.json",
+      failureStage: null,
+      error: null,
+      rollbackError: null,
+      runningAfter: true,
+    }));
+    const beforeEdited = h.applyCalls.length;
+    assert.equal(await app.useStore.getState().applyCustomRules(), "applied");
+    assert.equal(h.applyCalls.length, beforeEdited + 1);
+    assert.equal(h.applyCalls.at(-1)?.configJson.includes("edited.example"), true);
+
+    const staleGate: { resolve: ((result: CoreApplyResult) => void) | null } = {
+      resolve: null,
+    };
+    h.setApplyHandler(
+      () =>
+        new Promise<CoreApplyResult>((resolve) => {
+          staleGate.resolve = resolve;
+        }),
+    );
+    app.useStore.getState().setForceProxyText("full:stale.example");
+    const staleSave = app.useStore.getState().applyCustomRules();
+    for (let i = 0; i < 20 && h.applyCalls.length < beforeEdited + 2; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    h.setApplyHandler(() => ({
+      status: "applied",
+      configPath: "C:\\mock\\running-config.json",
+      failureStage: null,
+      error: null,
+      rollbackError: null,
+      runningAfter: true,
+    }));
+    await app.useStore.getState().setAdBlockEnabled(false);
+    staleGate.resolve?.({
+      status: "applied",
+      configPath: "C:\\mock\\running-config.json",
+      failureStage: null,
+      error: null,
+      rollbackError: null,
+      runningAfter: true,
+    });
+    assert.equal(await staleSave, "cancelled");
+    assert.equal(app.useStore.getState().adBlockEnabled, false);
+    assert.equal(app.useStore.getState().rulesDirty, true);
+    assert.equal(app.useStore.getState().forceProxyText.includes("stale.example"), false);
+    assert.equal(app.useStore.getState().rulesDraft?.forceProxyText, "full:stale.example");
+    assert.equal(app.useStore.getState().selectedOutbound, selected);
+    const lastJson = h.applyCalls.at(-1)?.configJson ?? "";
+    assert.equal(lastJson.includes("stale.example"), false);
   } finally {
     app.dispose();
   }
