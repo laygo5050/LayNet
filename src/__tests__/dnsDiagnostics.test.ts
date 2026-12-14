@@ -579,8 +579,14 @@ test("sing-box 1.15 feasibility probe confirms /dns/query returns Server=interna
     );
     assert.equal(hasRouteRemote, false);
   } finally {
-    child.kill("SIGKILL");
-    await new Promise((r) => child.once("exit", r));
+    // 内核提前退出时 exit 事件已经发过，再等会永远卡住
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill("SIGKILL");
+      await new Promise<void>((resolve) => {
+        child.once("exit", () => resolve());
+        setTimeout(resolve, 1000);
+      });
+    }
     udpRemote.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

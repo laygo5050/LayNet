@@ -3399,8 +3399,13 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
           return 0;
         }
 
-        const existingUris = new Set(get().nodes.map((n) => n.rawUri));
-        const fresh = batch.nodes.filter((n) => !existingUris.has(n.rawUri));
+        // 同一批里重复的链接也只导入一次
+        const seenUris = new Set(get().nodes.map((n) => n.rawUri));
+        const fresh = batch.nodes.filter((n) => {
+          if (seenUris.has(n.rawUri)) return false;
+          seenUris.add(n.rawUri);
+          return true;
+        });
         if (fresh.length > 0) {
           set({ nodes: ensureUniqueTags([...get().nodes, ...fresh]) });
           if (get().connected) {

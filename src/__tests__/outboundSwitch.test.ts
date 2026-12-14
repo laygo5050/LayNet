@@ -737,8 +737,14 @@ test("laynet-core proxy selector keeps live stream running when switch is cancel
   } finally {
     (clientSock as net.Socket | null)?.destroy();
     for (const s of targetSockets) s.destroy();
-    child.kill("SIGKILL");
-    await new Promise((r) => child.once("exit", r));
+    // 内核提前退出时 exit 事件已经发过，再等会永远卡住
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill("SIGKILL");
+      await new Promise<void>((resolve) => {
+        child.once("exit", () => resolve());
+        setTimeout(resolve, 1000);
+      });
+    }
     proxyA.closeAllConnections?.();
     proxyB.closeAllConnections?.();
     await Promise.all([

@@ -328,7 +328,17 @@ function normalizeDomainToken(raw: string): string {
     .replace(/\.+$/, "")
     .trim()
     .toLowerCase();
-  return cleaned;
+  return toAsciiHostname(cleaned);
+}
+
+/** 中文等国际化域名转成 punycode（`例子.中国` → `xn--fsqu00a.xn--fiqs8s`），与实际流量里的域名一致。 */
+function toAsciiHostname(host: string): string {
+  if (!/[^\x00-\x7f]/.test(host)) return host;
+  try {
+    return new URL(`http://${host}/`).hostname;
+  } catch {
+    return host;
+  }
 }
 
 function isValidDomainToken(token: string): boolean {

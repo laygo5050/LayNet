@@ -9,15 +9,16 @@ use std::ptr::{null, null_mut};
 #[cfg(windows)]
 use windows_sys::Win32::{
     Networking::WinInet::{
-        InternetSetOptionW, INTERNET_OPTION_PER_CONNECTION_OPTION, INTERNET_OPTION_REFRESH,
+        InternetQueryOptionW, InternetSetOptionW, INTERNET_OPTION_PER_CONNECTION_OPTION,
+        INTERNET_OPTION_REFRESH,
         INTERNET_OPTION_SETTINGS_CHANGED, INTERNET_PER_CONN_FLAGS, INTERNET_PER_CONN_OPTIONW,
         INTERNET_PER_CONN_OPTIONW_0, INTERNET_PER_CONN_OPTION_LISTW,
         INTERNET_PER_CONN_PROXY_BYPASS, INTERNET_PER_CONN_PROXY_SERVER, PROXY_TYPE_DIRECT,
         PROXY_TYPE_PROXY,
     },
     System::Registry::{
-        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
-        HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SZ,
+        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
+        RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SZ,
     },
     UI::WindowsAndMessaging::{
         SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
@@ -45,6 +46,15 @@ pub const PROXY_OVERRIDE: &str = concat!(
 const USER_NO_PROXY: &str = "localhost,127.0.0.1,::1,10.0.0.0/8,100.64.0.0/10,169.254.0.0/16,172.16.0.0/12,192.168.0.0/16,.local,.lan,.home.arpa";
 const LEGACY_USER_NO_PROXY: &str = "localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16";
 const BACKUP_USER_NO_PROXY_KEY: &str = "LAYNET_PREV_NO_PROXY";
+/// 开启前用户自己的 HTTP_PROXY / HTTPS_PROXY，关闭时写回。
+const BACKUP_USER_HTTP_PROXY_KEY: &str = "LAYNET_PREV_HTTP_PROXY";
+const BACKUP_USER_HTTPS_PROXY_KEY: &str = "LAYNET_PREV_HTTPS_PROXY";
+
+/// WinINet `INTERNET_PER_CONN_FLAGS` 的位（与 wininet.h 一致）。
+const WININET_FLAG_DIRECT: u32 = 0x1;
+const WININET_FLAG_PROXY: u32 = 0x2;
+const WININET_FLAG_AUTO_PROXY_URL: u32 = 0x4;
+const WININET_FLAG_AUTO_DETECT: u32 = 0x8;
 
 /// Grok Bot (Sand) 原生系统代理开关：设为 "1" 让其 Node 主/子进程跳过直连探测，动态跟随 Windows WinINet 系统代理
 const GROK_BOT_PROXY_ENV_KEY: &str = "SAND_SYSTEM_PROXY";
@@ -59,6 +69,16 @@ const INTERNET_SETTINGS_PATH: &str =
 
 #[cfg(windows)]
 const USER_ENV_PATH: &str = "Environment";
+
+/// 开启系统代理前的 WinINet 设置备份位置，断开时据此恢复自动检测、PAC 与原手动代理。
+#[cfg(windows)]
+const LAYNET_BACKUP_KEY_PATH: &str = "Software\\LayNet";
+#[cfg(windows)]
+const PREV_WININET_FLAGS_VALUE: &str = "PrevProxyFlags";
+#[cfg(windows)]
+const PREV_WININET_SERVER_VALUE: &str = "PrevProxyServer";
+#[cfg(windows)]
+const PREV_WININET_BYPASS_VALUE: &str = "PrevProxyBypass";
 
 #[cfg(windows)]
 fn to_wide(s: &str) -> Vec<u16> {
@@ -199,6 +219,152 @@ pub fn should_release_wininet_proxy(state: &SystemProxyState, expected_port: u16
     state.enabled && is_laynet_proxy_server(&state.server, expected_port)
 }
 
+/// 开启系统代理时，用户自己的 HTTP_PROXY / HTTPS_PROXY 备份怎么处理。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProxyEnvBackup {
+    /// 当前已经是 LayNet 的值（重复开启），保留已有备份
+    Keep,
+    /// 当前是用户自己的值，存下来
+    Save(String),
+    /// 当前没有值，旧备份已过期，删掉
+    Clear,
+}
+
+pub fn proxy_env_backup_on_enable(current: Option<&str>, host: &str, port: u16) -> ProxyEnvBackup {
+    match current.map(str::trim).filter(|value| !value.is_empty()) {
+        None => ProxyEnvBackup::Clear,
+        Some(value) if is_laynet_env_value(value, host, port) => ProxyEnvBackup::Keep,
+        Some(value) => ProxyEnvBackup::Save(value.to_string()),
+    }
+}
+
+/// 关闭系统代理时，HTTP_PROXY / HTTPS_PROXY 怎么处理。处理完备份一律删除。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProxyEnvRelease {
+    /// 当前不是 LayNet 的值（用户后来自己改过），不动
+    Keep,
+    /// 当前是 LayNet 的值且没有备份，删掉
+    Delete,
+    /// 当前是 LayNet 的值，写回用户原来的值
+    Restore(String),
+}
+
+pub fn proxy_env_on_disable(
+    current: Option<&str>,
+    backup: Option<&str>,
+    host: &str,
+    port: u16,
+) -> ProxyEnvRelease {
+    let ours = current
+        .map(|value| is_laynet_env_value(value, host, port))
+        .unwrap_or(false);
+    if !ours {
+        return ProxyEnvRelease::Keep;
+    }
+    match backup.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(orig) if !is_laynet_env_value(orig, host, port) => {
+            ProxyEnvRelease::Restore(orig.to_string())
+        }
+        _ => ProxyEnvRelease::Delete,
+    }
+}
+
+/// 开启系统代理前的 WinINet 设置。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WininetBackup {
+    pub flags: u32,
+    pub server: String,
+    pub bypass: String,
+}
+
+/// 开启时要保存的原设置。当前已经是 LayNet 的代理（重复开启）时返回 None，保留已有备份。
+pub fn wininet_backup_on_enable(
+    state: &SystemProxyState,
+    current_flags: u32,
+    current_bypass: &str,
+    port: u16,
+) -> Option<WininetBackup> {
+    if should_release_wininet_proxy(state, port) {
+        return None;
+    }
+    Some(WininetBackup {
+        flags: current_flags,
+        server: state.server.clone(),
+        bypass: current_bypass.to_string(),
+    })
+}
+
+/// 代理地址里只要有一项指向本机，就当作其他代理软件的本地端口。
+pub fn proxy_server_is_loopback(server: &str) -> bool {
+    server
+        .split(';')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .any(|part| {
+            let addr = part.split_once('=').map(|(_, addr)| addr).unwrap_or(part);
+            let addr = addr.trim().to_ascii_lowercase();
+            let addr = addr
+                .strip_prefix("http://")
+                .or_else(|| addr.strip_prefix("https://"))
+                .or_else(|| addr.strip_prefix("socks="))
+                .unwrap_or(&addr);
+            let host = if let Some(rest) = addr.strip_prefix('[') {
+                rest.split(']').next().unwrap_or("")
+            } else {
+                addr.split(':').next().unwrap_or("")
+            };
+            host == "localhost" || host == "::1" || host.starts_with("127.")
+        })
+}
+
+/// 释放系统代理时写回的 WinINet 设置。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WininetRestore {
+    pub flags: u32,
+    pub server: Option<String>,
+    pub bypass: Option<String>,
+}
+
+/// 有备份时恢复自动检测与 PAC 开关，以及原来的代理地址文本；原来开着的手动代理只在地址不是本机时恢复，
+/// 因为本机端口多半属于另一个可能已经退出的代理软件，恢复它会让浏览器断网。没有备份时退回纯直连。
+pub fn wininet_restore_plan(backup: Option<&WininetBackup>, port: u16) -> WininetRestore {
+    let Some(backup) = backup else {
+        return WininetRestore {
+            flags: WININET_FLAG_DIRECT,
+            server: None,
+            bypass: None,
+        };
+    };
+    let mut flags = WININET_FLAG_DIRECT
+        | (backup.flags & (WININET_FLAG_AUTO_PROXY_URL | WININET_FLAG_AUTO_DETECT));
+    let server = backup.server.trim();
+    let restore_manual = backup.flags & WININET_FLAG_PROXY != 0
+        && !server.is_empty()
+        && !is_laynet_proxy_server(server, port)
+        && !proxy_server_is_loopback(server);
+    if restore_manual {
+        flags |= WININET_FLAG_PROXY;
+    }
+    WininetRestore {
+        flags,
+        server: Some(backup.server.clone()),
+        bypass: Some(backup.bypass.clone()),
+    }
+}
+
+pub fn parse_wininet_backup(
+    flags: Option<&str>,
+    server: Option<&str>,
+    bypass: Option<&str>,
+) -> Option<WininetBackup> {
+    let flags = flags?.trim().parse::<u32>().ok()?;
+    Some(WininetBackup {
+        flags,
+        server: server.unwrap_or_default().to_string(),
+        bypass: bypass.unwrap_or_default().to_string(),
+    })
+}
+
 pub struct MergedNoProxy {
     pub effective: String,
     pub backup_to_save: Option<String>,
@@ -305,9 +471,24 @@ fn sync_user_proxy_env(enable: bool, host: &str, port: u16) {
         }
 
         let laynet_url = format!("http://{}:{}", host, port);
+        let proxy_env_keys = [
+            ("HTTP_PROXY", BACKUP_USER_HTTP_PROXY_KEY),
+            ("HTTPS_PROXY", BACKUP_USER_HTTPS_PROXY_KEY),
+        ];
         if enable {
-            write_reg_sz(hkey, "HTTP_PROXY", &laynet_url);
-            write_reg_sz(hkey, "HTTPS_PROXY", &laynet_url);
+            // 先备份用户自己的值再覆盖，关闭时写回
+            for (name, backup_key) in proxy_env_keys {
+                let current = read_reg_sz(hkey, name);
+                match proxy_env_backup_on_enable(current.as_deref(), host, port) {
+                    ProxyEnvBackup::Keep => {}
+                    ProxyEnvBackup::Save(value) => write_reg_sz(hkey, backup_key, &value),
+                    ProxyEnvBackup::Clear => {
+                        let w = to_wide(backup_key);
+                        RegDeleteValueW(hkey, w.as_ptr());
+                    }
+                }
+                write_reg_sz(hkey, name, &laynet_url);
+            }
 
             let cur_no_proxy = read_reg_sz(hkey, "NO_PROXY");
             let existing_backup = read_reg_sz(hkey, BACKUP_USER_NO_PROXY_KEY);
@@ -327,27 +508,28 @@ fn sync_user_proxy_env(enable: bool, host: &str, port: u16) {
             RegCloseKey(hkey);
             notify_environment_change();
         } else {
-            let cur_http = read_reg_sz(hkey, "HTTP_PROXY");
-            let cur_https = read_reg_sz(hkey, "HTTPS_PROXY");
             let mut changed = false;
-
-            if cur_http
-                .as_deref()
-                .map(|v| is_laynet_env_value(v, host, port))
-                .unwrap_or(false)
-            {
-                let w = to_wide("HTTP_PROXY");
-                RegDeleteValueW(hkey, w.as_ptr());
-                changed = true;
-            }
-            if cur_https
-                .as_deref()
-                .map(|v| is_laynet_env_value(v, host, port))
-                .unwrap_or(false)
-            {
-                let w = to_wide("HTTPS_PROXY");
-                RegDeleteValueW(hkey, w.as_ptr());
-                changed = true;
+            let mut backup_removed = false;
+            for (name, backup_key) in proxy_env_keys {
+                let current = read_reg_sz(hkey, name);
+                let backup = read_reg_sz(hkey, backup_key);
+                match proxy_env_on_disable(current.as_deref(), backup.as_deref(), host, port) {
+                    ProxyEnvRelease::Keep => {}
+                    ProxyEnvRelease::Delete => {
+                        let w = to_wide(name);
+                        RegDeleteValueW(hkey, w.as_ptr());
+                        changed = true;
+                    }
+                    ProxyEnvRelease::Restore(orig) => {
+                        write_reg_sz(hkey, name, &orig);
+                        changed = true;
+                    }
+                }
+                if backup.is_some() {
+                    let w = to_wide(backup_key);
+                    RegDeleteValueW(hkey, w.as_ptr());
+                    backup_removed = true;
+                }
             }
             let cur_no_proxy = read_reg_sz(hkey, "NO_PROXY");
             let saved_backup = read_reg_sz(hkey, BACKUP_USER_NO_PROXY_KEY);
@@ -372,7 +554,7 @@ fn sync_user_proxy_env(enable: bool, host: &str, port: u16) {
                 RegDeleteValueW(hkey, w.as_ptr());
             }
             RegCloseKey(hkey);
-            if changed {
+            if changed || backup_removed {
                 notify_environment_change();
             }
         }
@@ -384,14 +566,144 @@ fn sync_user_proxy_env(enable: bool, host: &str, port: u16) {
     }
 }
 
+/// 读取当前 WinINet 连接标志（直连 / 手动代理 / PAC / 自动检测）。
 #[cfg(windows)]
-unsafe fn apply_wininet_direct() -> Result<(), String> {
+unsafe fn query_wininet_flags() -> Option<u32> {
+    let mut options = [INTERNET_PER_CONN_OPTIONW {
+        dwOption: INTERNET_PER_CONN_FLAGS,
+        Value: INTERNET_PER_CONN_OPTIONW_0 { dwValue: 0 },
+    }];
+    let mut list = INTERNET_PER_CONN_OPTION_LISTW {
+        dwSize: std::mem::size_of::<INTERNET_PER_CONN_OPTION_LISTW>() as u32,
+        pszConnection: null_mut(),
+        dwOptionCount: options.len() as u32,
+        dwOptionError: 0,
+        pOptions: options.as_mut_ptr(),
+    };
+    let mut size = list.dwSize;
+    let ok = unsafe {
+        InternetQueryOptionW(
+            null(),
+            INTERNET_OPTION_PER_CONNECTION_OPTION,
+            &mut list as *mut INTERNET_PER_CONN_OPTION_LISTW as *mut core::ffi::c_void,
+            &mut size,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    Some(unsafe { options[0].Value.dwValue })
+}
+
+#[cfg(windows)]
+unsafe fn open_backup_key(create: bool) -> Option<HKEY> {
+    let subkey = to_wide(LAYNET_BACKUP_KEY_PATH);
+    let mut hkey: HKEY = null_mut();
+    let rc = unsafe {
+        if create {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                null(),
+                0,
+                KEY_READ | KEY_SET_VALUE,
+                null(),
+                &mut hkey,
+                null_mut(),
+            )
+        } else {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                KEY_READ | KEY_SET_VALUE,
+                &mut hkey,
+            )
+        }
+    };
+    if rc != 0 { None } else { Some(hkey) }
+}
+
+/// 开启系统代理前保存原设置。已经是 LayNet 的代理时保留已有备份。
+#[cfg(windows)]
+unsafe fn save_wininet_backup_if_needed(port: u16) {
+    let state = get_system_proxy_state();
+    let Some(flags) = (unsafe { query_wininet_flags() }) else {
+        return;
+    };
+    let bypass = unsafe {
+        let subkey = to_wide(INTERNET_SETTINGS_PATH);
+        let mut hkey: HKEY = null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+            String::new()
+        } else {
+            let value = read_reg_sz(hkey, "ProxyOverride").unwrap_or_default();
+            RegCloseKey(hkey);
+            value
+        }
+    };
+    let Some(backup) = wininet_backup_on_enable(&state, flags, &bypass, port) else {
+        return;
+    };
+    unsafe {
+        let Some(hkey) = open_backup_key(true) else {
+            return;
+        };
+        write_reg_sz(hkey, PREV_WININET_FLAGS_VALUE, &backup.flags.to_string());
+        write_reg_sz(hkey, PREV_WININET_SERVER_VALUE, &backup.server);
+        write_reg_sz(hkey, PREV_WININET_BYPASS_VALUE, &backup.bypass);
+        RegCloseKey(hkey);
+    }
+}
+
+/// 读出并删除备份。备份只用一次，过期的也一并清掉。
+#[cfg(windows)]
+unsafe fn take_wininet_backup() -> Option<WininetBackup> {
+    unsafe {
+        let hkey = open_backup_key(false)?;
+        let flags = read_reg_sz(hkey, PREV_WININET_FLAGS_VALUE);
+        let server = read_reg_sz(hkey, PREV_WININET_SERVER_VALUE);
+        let bypass = read_reg_sz(hkey, PREV_WININET_BYPASS_VALUE);
+        for name in [
+            PREV_WININET_FLAGS_VALUE,
+            PREV_WININET_SERVER_VALUE,
+            PREV_WININET_BYPASS_VALUE,
+        ] {
+            let w = to_wide(name);
+            RegDeleteValueW(hkey, w.as_ptr());
+        }
+        RegCloseKey(hkey);
+        parse_wininet_backup(flags.as_deref(), server.as_deref(), bypass.as_deref())
+    }
+}
+
+#[cfg(windows)]
+unsafe fn apply_wininet_restore(plan: &WininetRestore) -> Result<(), String> {
+    let mut server_wide = plan.server.as_deref().map(to_wide);
+    let mut bypass_wide = plan.bypass.as_deref().map(to_wide);
     let mut options = vec![INTERNET_PER_CONN_OPTIONW {
         dwOption: INTERNET_PER_CONN_FLAGS,
         Value: INTERNET_PER_CONN_OPTIONW_0 {
-            dwValue: PROXY_TYPE_DIRECT,
+            dwValue: plan.flags | PROXY_TYPE_DIRECT,
         },
     }];
+    if let Some(server) = server_wide.as_mut() {
+        options.push(INTERNET_PER_CONN_OPTIONW {
+            dwOption: INTERNET_PER_CONN_PROXY_SERVER,
+            Value: INTERNET_PER_CONN_OPTIONW_0 {
+                pszValue: server.as_mut_ptr(),
+            },
+        });
+    }
+    if let Some(bypass) = bypass_wide.as_mut() {
+        options.push(INTERNET_PER_CONN_OPTIONW {
+            dwOption: INTERNET_PER_CONN_PROXY_BYPASS,
+            Value: INTERNET_PER_CONN_OPTIONW_0 {
+                pszValue: bypass.as_mut_ptr(),
+            },
+        });
+    }
 
     let mut list = INTERNET_PER_CONN_OPTION_LISTW {
         dwSize: std::mem::size_of::<INTERNET_PER_CONN_OPTION_LISTW>() as u32,
@@ -425,8 +737,11 @@ pub fn release_laynet_system_proxy(port: u16) -> Result<bool, String> {
     #[cfg(windows)]
     {
         let state = get_system_proxy_state();
+        // 备份无论用不用都取出来删掉：不是 LayNet 的代理时说明用户后来自己改过，旧备份已过期
+        let backup = unsafe { take_wininet_backup() };
         let released_wininet = if should_release_wininet_proxy(&state, port) {
-            unsafe { apply_wininet_direct()? };
+            let plan = wininet_restore_plan(backup.as_ref(), port);
+            unsafe { apply_wininet_restore(&plan)? };
             true
         } else {
             false
@@ -452,6 +767,7 @@ pub fn set_system_proxy(enable: bool, host: &str, port: u16) -> Result<(), Strin
 
     #[cfg(windows)]
     unsafe {
+        save_wininet_backup_if_needed(port);
         let server_str = format!("{}:{}", host, port);
         let mut server_wide = to_wide(&server_str);
         let mut bypass_wide = to_wide(PROXY_OVERRIDE);
@@ -713,5 +1029,155 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&temp_appdata);
+    }
+
+    #[test]
+    fn user_http_proxy_is_backed_up_on_enable_and_restored_on_disable() {
+        let ours = "http://127.0.0.1:7890";
+        let corp = "http://corp.example:8080";
+
+        // 开启：用户原来的值要存下来；已经是 LayNet 的值不覆盖备份；没有值时清掉过期备份
+        assert_eq!(
+            proxy_env_backup_on_enable(Some(corp), "127.0.0.1", 7890),
+            ProxyEnvBackup::Save(corp.to_string())
+        );
+        assert_eq!(
+            proxy_env_backup_on_enable(Some(ours), "127.0.0.1", 7890),
+            ProxyEnvBackup::Keep
+        );
+        assert_eq!(
+            proxy_env_backup_on_enable(None, "127.0.0.1", 7890),
+            ProxyEnvBackup::Clear
+        );
+        assert_eq!(
+            proxy_env_backup_on_enable(Some("  "), "127.0.0.1", 7890),
+            ProxyEnvBackup::Clear
+        );
+
+        // 关闭：仍是 LayNet 的值才动；有备份写回，没备份删除
+        assert_eq!(
+            proxy_env_on_disable(Some(ours), Some(corp), "127.0.0.1", 7890),
+            ProxyEnvRelease::Restore(corp.to_string())
+        );
+        assert_eq!(
+            proxy_env_on_disable(Some(ours), None, "127.0.0.1", 7890),
+            ProxyEnvRelease::Delete
+        );
+        // 备份里竟然是 LayNet 自己的值，不能写回
+        assert_eq!(
+            proxy_env_on_disable(Some(ours), Some(ours), "127.0.0.1", 7890),
+            ProxyEnvRelease::Delete
+        );
+        // 用户后来自己改过：不动
+        assert_eq!(
+            proxy_env_on_disable(Some("http://other:3128"), Some(corp), "127.0.0.1", 7890),
+            ProxyEnvRelease::Keep
+        );
+        assert_eq!(
+            proxy_env_on_disable(None, Some(corp), "127.0.0.1", 7890),
+            ProxyEnvRelease::Keep
+        );
+    }
+
+    #[test]
+    fn wininet_backup_skips_when_laynet_already_owns_the_proxy() {
+        let ours = SystemProxyState {
+            enabled: true,
+            server: "127.0.0.1:7890".to_string(),
+        };
+        assert_eq!(wininet_backup_on_enable(&ours, 0x3, "<local>", 7890), None);
+
+        let windows_default = SystemProxyState {
+            enabled: false,
+            server: String::new(),
+        };
+        assert_eq!(
+            wininet_backup_on_enable(&windows_default, 0x9, "", 7890),
+            Some(WininetBackup {
+                flags: 0x9,
+                server: String::new(),
+                bypass: String::new(),
+            })
+        );
+    }
+
+    #[test]
+    fn wininet_restore_brings_back_auto_detect_pac_and_corporate_proxy_only() {
+        // 没有备份：和以前一样退回纯直连
+        assert_eq!(
+            wininet_restore_plan(None, 7890),
+            WininetRestore {
+                flags: WININET_FLAG_DIRECT,
+                server: None,
+                bypass: None,
+            }
+        );
+
+        // Windows 默认的「自动检测设置」要恢复
+        let auto_detect = WininetBackup {
+            flags: WININET_FLAG_DIRECT | WININET_FLAG_AUTO_DETECT,
+            server: String::new(),
+            bypass: String::new(),
+        };
+        assert_eq!(
+            wininet_restore_plan(Some(&auto_detect), 7890).flags,
+            WININET_FLAG_DIRECT | WININET_FLAG_AUTO_DETECT
+        );
+
+        // PAC 脚本开关要恢复
+        let pac = WininetBackup {
+            flags: WININET_FLAG_DIRECT | WININET_FLAG_AUTO_PROXY_URL,
+            server: String::new(),
+            bypass: String::new(),
+        };
+        assert_eq!(
+            wininet_restore_plan(Some(&pac), 7890).flags,
+            WININET_FLAG_DIRECT | WININET_FLAG_AUTO_PROXY_URL
+        );
+
+        // 公司代理（非本机地址）恢复成手动代理，地址和例外列表写回
+        let corp = WininetBackup {
+            flags: WININET_FLAG_DIRECT | WININET_FLAG_PROXY,
+            server: "proxy.corp.example:8080".to_string(),
+            bypass: "*.corp.example;<local>".to_string(),
+        };
+        assert_eq!(
+            wininet_restore_plan(Some(&corp), 7890),
+            WininetRestore {
+                flags: WININET_FLAG_DIRECT | WININET_FLAG_PROXY,
+                server: Some("proxy.corp.example:8080".to_string()),
+                bypass: Some("*.corp.example;<local>".to_string()),
+            }
+        );
+
+        // 另一个代理软件的本机端口：不恢复手动代理，免得它已退出导致断网
+        for server in [
+            "127.0.0.1:7897",
+            "localhost:10809",
+            "http=127.0.0.1:7897;https=127.0.0.1:7897",
+            "[::1]:1080",
+        ] {
+            let other_app = WininetBackup {
+                flags: WININET_FLAG_DIRECT | WININET_FLAG_PROXY | WININET_FLAG_AUTO_DETECT,
+                server: server.to_string(),
+                bypass: String::new(),
+            };
+            assert_eq!(
+                wininet_restore_plan(Some(&other_app), 7890).flags,
+                WININET_FLAG_DIRECT | WININET_FLAG_AUTO_DETECT,
+                "{server}"
+            );
+        }
+
+        // 备份标志读不出来就当没有备份
+        assert_eq!(parse_wininet_backup(Some("abc"), None, None), None);
+        assert_eq!(
+            parse_wininet_backup(Some("9"), Some("x:1"), None),
+            Some(WininetBackup {
+                flags: 9,
+                server: "x:1".to_string(),
+                bypass: String::new(),
+            })
+        );
     }
 }
