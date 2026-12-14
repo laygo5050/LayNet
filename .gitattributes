@@ -1,0 +1,15 @@
+# 仓库里统一存 LF，检出时按各台机器自己的设置转换（Windows 上是 CRLF）
+* text=auto
+
+# Windows 脚本在工作区必须是 CRLF
+*.cmd text eol=crlf
+*.bat text eol=crlf
+*.ps1 text eol=crlf
+
+# 二进制文件不做任何转换
+*.exe binary
+*.dll binary
+*.png binary
+*.ico binary
+*.icns binary
+*.zip binary
