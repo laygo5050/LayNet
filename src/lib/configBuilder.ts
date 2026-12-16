@@ -40,10 +40,31 @@ export const PRIVATE_LOCAL_SUFFIXES = [
 /**
  * 内置五大 AI 套件（Antigravity / Cursor / Grok / ChatGPT & Codex / Claude）加速清单：
  * - 已剔除 `agent.exe` / `inno_updater.exe` / `elevate.exe` / `language_server.exe` 等易与第三方软件碰撞的泛用进程名；
- * - 域名规则位于 `geosite-cn` 之上（防止带 `@cn` 标记的登录/更新 CDN 被误判直连掉登录）；
- * - 进程规则采用不区分大小写的 `process_path_regex` 并置于 `geosite-cn` / `geoip-cn` 之后，确保 IDE 内调用国内大模型 API、国内镜像源与国内公网机 0ms 直连，同时未知海外接口自动走代理。
+ * - 域名规则位于 `geosite-cn` 之上（防止带 `@cn` 标记的登录/更新/风控 CDN 被误判直连掉登录或触发风控）；
+ * - 纯海外独立客户端进程（`AI_SUITE_STRICT_PROXY_PROCESSES`：Claude / ChatGPT Desktop / Grok）置於 `adBlock` 与 `geosite-cn` / `geoip-cn` 之上强制走代理（仅次于直连模式、用户强制直连与局域网私网）；
+ * - IDE 与编码代理进程（`AI_SUITE_IDE_PROXY_PROCESSES`：Antigravity / Cursor / Codex CLI）采用不区分大小写的 `process_path_regex` 并置于 `geosite-cn` / `geoip-cn` 之后，确保 IDE 内调用国内大模型 API、国内镜像源与国内公网机 0ms 直连，同时未知海外接口自动走代理。
  */
-export const AI_SUITE_FORCE_PROXY_PROCESSES = [
+export const AI_SUITE_STRICT_PROXY_PROCESSES = [
+  // Claude / Anthropic / Claude Code
+  "Claude.exe",
+  "claude-code.exe",
+  "cowork-svc.exe",
+  "claude-ssh-broker.exe",
+  "claude-ssh-proxy.exe",
+  // ChatGPT / OpenAI Desktop & Computer Use
+  "ChatGPT.exe",
+  "openai.exe",
+  "codex-computer-use.exe",
+  "codex-computer-use-swift.exe",
+  "codex-windows-sandbox-service.exe",
+  // Grok (xAI)
+  "Grok.exe",
+  "grok-windows-x86_64.exe",
+  "Grok Bot.exe",
+  "GrokBot.exe",
+];
+
+export const AI_SUITE_IDE_PROXY_PROCESSES = [
   // Antigravity (Google)
   "Antigravity.exe",
   "AntigravitySetup.exe",
@@ -51,19 +72,15 @@ export const AI_SUITE_FORCE_PROXY_PROCESSES = [
   "Cursor.exe",
   "cursor-agent.exe",
   "CursorSetup.exe",
-  // Grok (xAI)
-  "Grok.exe",
-  "grok-windows-x86_64.exe",
-  "Grok Bot.exe",
-  "GrokBot.exe",
-  // ChatGPT / OpenAI / Codex
-  "ChatGPT.exe",
+  "cursor-cua-sidecar.exe",
+  // Codex CLI / Host
   "codex.exe",
-  "codex-windows-sandbox-service.exe",
-  "openai.exe",
-  // Claude / Anthropic / Claude Code
-  "Claude.exe",
-  "claude-code.exe",
+  "codex-code-mode-host.exe",
+];
+
+export const AI_SUITE_FORCE_PROXY_PROCESSES = [
+  ...AI_SUITE_STRICT_PROXY_PROCESSES,
+  ...AI_SUITE_IDE_PROXY_PROCESSES,
 ];
 
 export const AI_SUITE_FORCE_PROXY_DOMAINS = [
@@ -127,13 +144,23 @@ export const AI_SUITE_FORCE_PROXY_DOMAINS = [
   "arkoselabs.com",
   "funcaptcha.com",
   "statsigapi.net",
+  "statsig.com",
   "featuregates.org",
+  "sentry.io",
+  "stripe.com",
+  "stripe.network",
+  "stripecdn.com",
+  "intercom.io",
+  "intercomcdn.com",
   // Claude / Anthropic / Claude Code
   "claude.ai",
   "claude.com",
+  "claude.gg",
   "anthropic.com",
+  "anthropic.ai",
   "claudeusercontent.com",
   "clau.de",
+  "claudemcpclient.com",
   // Microsoft Copilot（防止被 geosite-cn 中的 bing.com @cn 误判直连锁区）
   "copilot.microsoft.com",
   "sydney.bing.com",
@@ -196,7 +223,9 @@ export const ADBLOCK_SAFE_ALLOWLIST_DOMAINS = [
   "arkoselabs.com",
   "funcaptcha.com",
   "statsigapi.net",
+  "statsig.com",
   "featuregates.org",
+  "stripe.com",
   "github.com",
   "githubusercontent.com",
   "npmjs.org",
@@ -678,6 +707,7 @@ export function nodeToSingBoxOutbound(
       server: node.server,
       server_port: node.serverPort,
       uuid: v.uuid,
+      connect_timeout: "10s",
       udp_fragment: true,
     };
 
@@ -731,6 +761,7 @@ export function nodeToSingBoxOutbound(
       tag: node.tag,
       server: node.server,
       password: h.password,
+      connect_timeout: "10s",
       udp_fragment: true,
     };
 
@@ -797,6 +828,7 @@ export function nodeToSingBoxOutbound(
       server_port: node.serverPort,
       method: s.method,
       password: s.password,
+      connect_timeout: "10s",
       udp_fragment: true,
     };
     if (s.plugin) {
@@ -818,6 +850,7 @@ export function nodeToSingBoxOutbound(
       uuid: v.uuid,
       security: v.security,
       alter_id: v.alterId,
+      connect_timeout: "10s",
       udp_fragment: true,
     };
     if (v.alterId === 0) {
@@ -852,6 +885,7 @@ export function nodeToSingBoxOutbound(
       server: node.server,
       server_port: node.serverPort,
       password: t.password,
+      connect_timeout: "10s",
       udp_fragment: true,
     };
 
@@ -1260,7 +1294,8 @@ export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<strin
   const forceProxyDomainMatcher = buildDomainMatcherFields(forceProxy);
   const forceDirectProcessRegexes = buildProcessPathRegexes(forceDirect.processNames);
   const forceProxyProcessRegexes = buildProcessPathRegexes(forceProxy.processNames);
-  const aiSuiteProcessRegexes = buildProcessPathRegexes(AI_SUITE_FORCE_PROXY_PROCESSES);
+  const aiSuiteStrictProcessRegexes = buildProcessPathRegexes(AI_SUITE_STRICT_PROXY_PROCESSES);
+  const aiSuiteIdeProcessRegexes = buildProcessPathRegexes(AI_SUITE_IDE_PROXY_PROCESSES);
 
   // 多层防污染 DNS 规则（sing-box v1.14+ 标准格式）：
   // 1) 本机 hosts 内存 0ms 优先命中
@@ -1336,6 +1371,9 @@ export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<strin
   }
   if (aiSuiteProxyEnabled) {
     pushProxiedDns({ domain_suffix: AI_SUITE_FORCE_PROXY_DOMAINS });
+    if (aiSuiteStrictProcessRegexes.length > 0) {
+      pushProxiedDns({ process_path_regex: aiSuiteStrictProcessRegexes });
+    }
   }
   if (adBlockEnabled) {
     dnsRules.push(createAdBlockRejectRule());
@@ -1348,8 +1386,8 @@ export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<strin
     server: "dns-direct",
   });
   pushProxiedDns({ rule_set: "geosite-geolocation-!cn" });
-  if (aiSuiteProxyEnabled && aiSuiteProcessRegexes.length > 0) {
-    pushProxiedDns({ process_path_regex: aiSuiteProcessRegexes });
+  if (aiSuiteProxyEnabled && aiSuiteIdeProcessRegexes.length > 0) {
+    pushProxiedDns({ process_path_regex: aiSuiteIdeProcessRegexes });
   }
   if (fakeIp) {
     dnsRules.push({
@@ -1370,11 +1408,11 @@ export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<strin
     });
   }
 
-  // 路由规则合成：30ms 本机极速嗅探 + 回环死锁保护 + 强制直连超越全局代理 + 白名单优先于去广告 + 国内/海外精准分流
+  // 路由规则合成：300ms 协议嗅探 + 回环死锁保护 + 强制直连超越全局代理 + 白名单优先于去广告 + 国内/海外精准分流
   const routeRules: Record<string, unknown>[] = [
     {
       action: "sniff",
-      timeout: "30ms",
+      timeout: "300ms",
     },
     {
       protocol: "dns",
@@ -1480,7 +1518,7 @@ export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<strin
     });
   }
 
-  // 内置 AI 核心服务域名优先走代理（位于去广告与 geosite-cn 之上，防止误杀或被 @cn 标记误判直连掉登录）
+  // 内置 AI 核心服务域名与纯海外客户端进程优先走代理（位于去广告与 geosite-cn / geoip-cn 之上，防止误杀或漏直连触发风控）
   if (aiSuiteProxyEnabled) {
     if (input.tunMode) {
       routeRules.push({
@@ -1494,6 +1532,20 @@ export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<strin
       domain_suffix: AI_SUITE_FORCE_PROXY_DOMAINS,
       outbound: "proxy",
     });
+    if (aiSuiteStrictProcessRegexes.length > 0) {
+      if (input.tunMode) {
+        routeRules.push({
+          process_path_regex: aiSuiteStrictProcessRegexes,
+          protocol: "quic",
+          port: 443,
+          action: "reject",
+        });
+      }
+      routeRules.push({
+        process_path_regex: aiSuiteStrictProcessRegexes,
+        outbound: "proxy",
+      });
+    }
   }
 
   // 去广告与防追踪（默认开启）：秋风与 DustinWin anti-AD 取并集后毫秒级 reject；受安全白名单与用户黑白名单保护，且在全局直连下自动绕过
@@ -1554,9 +1606,9 @@ export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<strin
     outbound: "direct",
   });
 
-  if (aiSuiteProxyEnabled && aiSuiteProcessRegexes.length > 0) {
+  if (aiSuiteProxyEnabled && aiSuiteIdeProcessRegexes.length > 0) {
     routeRules.push({
-      process_path_regex: aiSuiteProcessRegexes,
+      process_path_regex: aiSuiteIdeProcessRegexes,
       outbound: "proxy",
     });
   }
@@ -1572,7 +1624,6 @@ export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<strin
           action: "resolve",
           server: dnsLeakProtection ? "dns-remote" : "dns-direct",
           strategy: "ipv4_only",
-          disable_cache: true,
         }
       : { action: "resolve" },
   );

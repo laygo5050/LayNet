@@ -591,3 +591,179 @@ test("regression: syncTray sends unmasked sysProxy/tunMode, leak-guard-status sy
   );
   app.dispose();
 });
+
+test("setExitLock hot-reloads core when connected so unlocking restores candidates and node switching", async () => {
+  const nodeA = parseSingleShareUri("trojan://a@node-a.example:443#NodeA");
+  const nodeB = parseSingleShareUri("trojan://b@node-b.example:443#NodeB");
+  assert.ok(nodeA && nodeB);
+
+  const switchedTags: Array<{ tag: string; selector: string }> = [];
+  const harness = appliedRequests();
+  harness.deps.switchClashOutbound = async (
+    outboundTag: string,
+    selectorName = "proxy",
+  ) => {
+    switchedTags.push({ tag: outboundTag, selector: selectorName });
+    const latestConfig = harness.requests.at(-1)?.configJson;
+    assert.ok(latestConfig);
+    const parsed = JSON.parse(latestConfig) as {
+      outbounds: Array<{ tag?: string; outbounds?: string[] }>;
+    };
+    const proxy = parsed.outbounds.find((o) => o.tag === selectorName);
+    if (!proxy?.outbounds?.includes(outboundTag)) {
+      throw new Error("切换节点失败 (HTTP 400)");
+    }
+  };
+  harness.deps.queryClashSelectorNow = async () => nodeB.tag;
+
+  const app = createAppStore(harness.deps);
+  app.useStore.setState({
+    nodes: [nodeA, nodeB],
+    selectedOutbound: nodeA.id,
+    exitLock: true,
+    routingMode: "rule",
+    sysProxy: true,
+    tunMode: false,
+    isAdmin: true,
+  });
+
+  await app.useStore.getState().connectCore();
+  assert.equal(harness.requests.length, 1);
+  const lockedCfg = JSON.parse(harness.requests[0]!.configJson) as {
+    outbounds: Array<{ tag?: string; outbounds?: string[] }>;
+    route: { rules: Array<{ clash_mode?: string }> };
+  };
+  assert.deepEqual(
+    lockedCfg.outbounds.find((o) => o.tag === "proxy")?.outbounds,
+    [nodeA.tag],
+  );
+  assert.equal(
+    lockedCfg.outbounds.some((o) => o.tag === "auto"),
+    false,
+  );
+  assert.equal(
+    lockedCfg.route.rules.some((r) => r.clash_mode === "direct"),
+    false,
+  );
+
+  // Unlock while connected: must hot-reload core with full candidate list
+  await app.useStore.getState().setExitLock(false);
+  assert.equal(harness.requests.length, 2);
+  assert.equal(harness.requests[1]?.exitLock, false);
+  assert.equal(app.useStore.getState().exitLock, false);
+  const unlockedCfg = JSON.parse(harness.requests[1]!.configJson) as {
+    outbounds: Array<{ tag?: string; outbounds?: string[] }>;
+    route: { rules: Array<{ clash_mode?: string }> };
+  };
+  assert.deepEqual(
+    unlockedCfg.outbounds.find((o) => o.tag === "proxy")?.outbounds,
+    ["auto", nodeA.tag, nodeB.tag, "direct"],
+  );
+  assert.equal(
+    unlockedCfg.outbounds.some((o) => o.tag === "auto"),
+    true,
+  );
+  assert.equal(
+    unlockedCfg.route.rules.some((r) => r.clash_mode === "direct"),
+    true,
+  );
+  assert.match(
+    app.useStore.getState().toasts.at(-1)?.message ?? "",
+    /已解除出口锁定/,
+  );
+
+  // Subsequent node switch must succeed against the reloaded core
+  await app.useStore.getState().selectOutbound(nodeB.id);
+  assert.deepEqual(switchedTags, [{ tag: nodeB.tag, selector: "proxy" }]);
+  assert.equal(app.useStore.getState().selectedOutbound, nodeB.id);
+
+  // Re-locking while connected hot-reloads core back to single concrete outbound
+  await app.useStore.getState().setExitLock(true);
+  assert.equal(harness.requests.length, 3);
+  assert.equal(harness.requests[2]?.exitLock, true);
+  assert.equal(app.useStore.getState().exitLock, true);
+  const relockedCfg = JSON.parse(harness.requests[2]!.configJson) as {
+    outbounds: Array<{ tag?: string; outbounds?: string[] }>;
+    route: { rules: Array<{ clash_mode?: string }> };
+  };
+  assert.deepEqual(
+    relockedCfg.outbounds.find((o) => o.tag === "proxy")?.outbounds,
+    [nodeB.tag],
+  );
+  assert.equal(
+    relockedCfg.outbounds.some((o) => o.tag === "auto"),
+    false,
+  );
+  assert.equal(
+    relockedCfg.route.rules.some((r) => r.clash_mode === "direct"),
+    false,
+  );
+  assert.match(
+    app.useStore.getState().toasts.at(-1)?.message ?? "",
+    /已锁定当前出口/,
+  );
+  app.dispose();
+});
+
+test("setExitLock rolls back on reload rollback and skips reload when offline", async () => {
+  const node = parseSingleShareUri(NODE_URI);
+  assert.ok(node);
+
+  // 1. Offline toggling updates state & tray without applying core config
+  const offlineHarness = appliedRequests();
+  const syncedPayloads: Array<{ exitLock?: boolean }> = [];
+  offlineHarness.deps.syncTrayState = async (payload) => {
+    syncedPayloads.push({ exitLock: payload.exitLock });
+  };
+  const offlineApp = createAppStore(offlineHarness.deps);
+  offlineApp.useStore.setState({
+    nodes: [node],
+    selectedOutbound: node.id,
+    connected: false,
+    exitLock: false,
+  });
+  await offlineApp.useStore.getState().setExitLock(true);
+  assert.equal(offlineApp.useStore.getState().exitLock, true);
+  assert.equal(offlineHarness.requests.length, 0);
+  assert.equal(syncedPayloads.at(-1)?.exitLock, true);
+  await offlineApp.useStore.getState().setExitLock(false);
+  assert.equal(offlineApp.useStore.getState().exitLock, false);
+  assert.equal(offlineHarness.requests.length, 0);
+  assert.equal(syncedPayloads.at(-1)?.exitLock, false);
+  offlineApp.dispose();
+
+  // 2. Rollback during connected setExitLock(false) reverts exitLock without unlocked toast
+  const rollbackHarness = appliedRequests();
+  let applyCount = 0;
+  rollbackHarness.deps.applyLayNetCoreConfig = async (request) => {
+    applyCount += 1;
+    rollbackHarness.requests.push(request);
+    if (applyCount === 1) {
+      return { status: "applied", runningAfter: true };
+    }
+    return {
+      status: "rolled_back",
+      runningAfter: true,
+      error: "simulated reload failure",
+      failureStage: "startup",
+    };
+  };
+  const app = createAppStore(rollbackHarness.deps);
+  app.useStore.setState({
+    nodes: [node],
+    selectedOutbound: node.id,
+    exitLock: true,
+    sysProxy: true,
+    tunMode: false,
+    isAdmin: true,
+  });
+  await app.useStore.getState().connectCore();
+  assert.equal(app.useStore.getState().exitLock, true);
+
+  await app.useStore.getState().setExitLock(false);
+  assert.equal(app.useStore.getState().exitLock, true);
+  const toasts = app.useStore.getState().toasts.map((t) => t.message);
+  assert.equal(toasts.some((m) => m.includes("已解除出口锁定")), false);
+  assert.equal(toasts.some((m) => m.includes("已回滚")), true);
+  app.dispose();
+});

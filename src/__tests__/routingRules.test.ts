@@ -11,6 +11,8 @@ import {
   ADBLOCK_SAFE_ALLOWLIST_DOMAINS,
   AI_SUITE_FORCE_PROXY_DOMAINS,
   AI_SUITE_FORCE_PROXY_PROCESSES,
+  AI_SUITE_IDE_PROXY_PROCESSES,
+  AI_SUITE_STRICT_PROXY_PROCESSES,
   buildProcessPathRegexes,
   buildSingBoxConfig,
   countCustomRules,
@@ -100,6 +102,43 @@ test("AI suite built-in lists exclude generic collision-prone processes and broa
   assert.ok(AI_SUITE_FORCE_PROXY_DOMAINS.includes("livekit.cloud"));
   assert.ok(AI_SUITE_FORCE_PROXY_DOMAINS.includes("copilot.microsoft.com"));
   assert.ok(AI_SUITE_FORCE_PROXY_DOMAINS.includes("ai.google"));
+  for (const domain of [
+    "statsig.com",
+    "sentry.io",
+    "stripe.com",
+    "stripe.network",
+    "stripecdn.com",
+    "intercom.io",
+    "intercomcdn.com",
+    "claude.gg",
+    "anthropic.ai",
+    "claudemcpclient.com",
+  ]) {
+    assert.ok(AI_SUITE_FORCE_PROXY_DOMAINS.includes(domain), `expected AI domain ${domain}`);
+  }
+
+  const lowerStrict = AI_SUITE_STRICT_PROXY_PROCESSES.map((p) => p.toLowerCase());
+  const lowerIde = AI_SUITE_IDE_PROXY_PROCESSES.map((p) => p.toLowerCase());
+  for (const proc of [
+    "claude.exe",
+    "cowork-svc.exe",
+    "claude-ssh-broker.exe",
+    "claude-ssh-proxy.exe",
+    "chatgpt.exe",
+    "codex-computer-use.exe",
+    "codex-computer-use-swift.exe",
+  ]) {
+    assert.ok(lowerStrict.includes(proc), `expected strict AI process ${proc}`);
+    assert.ok(lowerProcs.includes(proc), `expected union AI process ${proc}`);
+  }
+  for (const forbidden of ["agent.exe", "inno_updater.exe", "elevate.exe", "language_server.exe"]) {
+    assert.ok(!lowerStrict.includes(forbidden));
+    assert.ok(!lowerIde.includes(forbidden));
+  }
+  assert.ok(lowerIde.includes("antigravity.exe"));
+  assert.ok(lowerIde.includes("cursor.exe"));
+  assert.ok(lowerIde.includes("cursor-cua-sidecar.exe"));
+  assert.ok(lowerIde.includes("codex-code-mode-host.exe"));
 });
 
 test("buildSingBoxConfig wires five-stage pipeline, hosts/local DNS, 500ms cn-probe, case-insensitive process regex, BT direct, and AI split", () => {
@@ -147,7 +186,7 @@ test("buildSingBoxConfig wires five-stage pipeline, hosts/local DNS, 500ms cn-pr
   assert.equal(route.auto_detect_interface, true);
   assert.equal(route.final, "proxy");
   assert.equal(route.rules[0]?.action, "sniff");
-  assert.equal(route.rules[0]?.timeout, "30ms");
+  assert.equal(route.rules[0]?.timeout, "300ms");
 
   const isAdBlockRule = (r: Record<string, unknown>) =>
     r.type === "logical" &&
@@ -192,17 +231,29 @@ test("buildSingBoxConfig wires five-stage pipeline, hosts/local DNS, 500ms cn-pr
   const dnsIdxAiDomain = dns.rules.findIndex(
     (r) => Array.isArray(r.domain_suffix) && r.domain_suffix.includes("openai.com"),
   );
+  const dnsIdxStrictAiProc = dns.rules.findIndex(
+    (r) =>
+      Array.isArray(r.process_path_regex) &&
+      r.process_path_regex.some((p: string) => p.includes("Claude\\.exe")),
+  );
   const dnsIdxAdBlock = dns.rules.findIndex(isAdBlockRule);
   const dnsIdxGlobal = dns.rules.findIndex((r) => r.clash_mode === "global");
   const dnsIdxGeositeCn = dns.rules.findIndex((r) => r.rule_set === "geosite-cn");
+  const dnsIdxIdeAiProc = dns.rules.findIndex(
+    (r) =>
+      Array.isArray(r.process_path_regex) &&
+      r.process_path_regex.some((p: string) => p.includes("Cursor\\.exe")),
+  );
   const cnProbeIdxDefault = dns.rules.findIndex((r) => r.tag === "cn-probe");
   assert.ok(dnsIdxDirectMode > 0);
   assert.ok(dnsIdxForceDirectProc > dnsIdxDirectMode);
   assert.ok(dnsIdxForceProxy > dnsIdxForceDirectProc);
   assert.ok(dnsIdxAiDomain > dnsIdxForceProxy);
-  assert.ok(dnsIdxAdBlock > dnsIdxAiDomain);
+  assert.ok(dnsIdxStrictAiProc > dnsIdxAiDomain);
+  assert.ok(dnsIdxAdBlock > dnsIdxStrictAiProc);
   assert.ok(dnsIdxGlobal > dnsIdxAdBlock);
   assert.ok(dnsIdxGeositeCn > dnsIdxGlobal);
+  assert.ok(dnsIdxIdeAiProc > dnsIdxGeositeCn);
   assert.equal(cnProbeIdxDefault, -1);
 
   const cfgLeakProbe = buildSingBoxConfig({
@@ -239,6 +290,12 @@ test("buildSingBoxConfig wires five-stage pipeline, hosts/local DNS, 500ms cn-pr
   const idxAiDomain = route.rules.findIndex(
     (r) => Array.isArray(r.domain_suffix) && r.domain_suffix.includes("openai.com"),
   );
+  const idxStrictAiProc = route.rules.findIndex(
+    (r) =>
+      Array.isArray(r.process_path_regex) &&
+      r.process_path_regex.some((p: string) => p.includes("Claude\\.exe")) &&
+      r.outbound === "proxy",
+  );
   const idxAdBlockReject = route.rules.findIndex(isAdBlockRule);
   const idxGlobalMode = route.rules.findIndex(
     (r) => r.clash_mode === "global" && r.outbound === "proxy",
@@ -270,7 +327,8 @@ test("buildSingBoxConfig wires five-stage pipeline, hosts/local DNS, 500ms cn-pr
   assert.ok(idxForceProxyCidr < idxFirstPrivate);
   assert.ok(idxFirstPrivate < idxForceProxy);
   assert.ok(idxForceProxy < idxAiDomain);
-  assert.ok(idxAiDomain < idxAdBlockReject);
+  assert.ok(idxAiDomain < idxStrictAiProc);
+  assert.ok(idxStrictAiProc < idxAdBlockReject);
   assert.ok(idxAdBlockReject < idxGlobalMode);
   assert.ok(idxGlobalMode < idxGeositeCn);
   assert.ok(idxGeositeCn < idxGeositeNotCn);
@@ -326,9 +384,17 @@ test("buildSingBoxConfig wires five-stage pipeline, hosts/local DNS, 500ms cn-pr
     false,
   );
   assert.equal(
+    disabledRouteRules.some((r) => Array.isArray(r.process_path_regex)),
+    false,
+  );
+  assert.equal(
     disabledDnsRules.some(
       (r) => Array.isArray(r.domain_suffix) && r.domain_suffix.includes("openai.com"),
     ),
+    false,
+  );
+  assert.equal(
+    disabledDnsRules.some((r) => Array.isArray(r.process_path_regex)),
     false,
   );
   assert.equal(disabledRouteRules.some(isAdBlockRule), false);
@@ -1336,4 +1402,89 @@ test("regression: exitLock config enforcement, direct-local private routing, mal
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   }
+});
+
+test("nodeToSingBoxOutbound sets connect_timeout to 10s for all supported proxy protocols", () => {
+  const vmessPayload = Buffer.from(
+    JSON.stringify({
+      v: "2",
+      ps: "vmess-demo",
+      add: "vmess.example.com",
+      port: 443,
+      id: "11111111-1111-1111-1111-111111111111",
+      aid: 0,
+      net: "ws",
+      tls: "tls",
+    }),
+  ).toString("base64");
+
+  const samples = [
+    parseSingleShareUri("vless://11111111-1111-1111-1111-111111111111@vless.example.com:443?security=tls#vless-demo"),
+    parseSingleShareUri("hy2://secret@hy2.example.com:443#hy2-demo"),
+    parseSingleShareUri("ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@ss.example.com:8388#ss-demo"),
+    parseSingleShareUri(`vmess://${vmessPayload}`),
+    parseSingleShareUri("trojan://secret@trojan.example.com:443#trojan-demo"),
+  ];
+
+  for (const node of samples) {
+    assert.ok(node, "sample URI should parse");
+    const outbound = nodeToSingBoxOutbound(node);
+    assert.equal(outbound.connect_timeout, "10s", `expected connect_timeout=10s for ${node.protocol}`);
+  }
+});
+
+test("TUN mode routes strict overseas AI desktop clients above adBlock/geosite-cn and rejects their QUIC", () => {
+  const node = parseSingleShareUri("trojan://demo@node.example:443#Demo");
+  assert.ok(node);
+
+  const cfgTun = buildSingBoxConfig({
+    nodes: [node],
+    selectedOutbound: node.id,
+    routingMode: "rule",
+    tunMode: true,
+    aiSuiteProxyEnabled: true,
+    adBlockEnabled: true,
+    forceProxyText: "",
+    forceDirectText: "",
+  });
+
+  const routeRules = (cfgTun.route as { rules: Array<Record<string, unknown>> }).rules;
+  const dnsRules = (cfgTun.dns as { rules: Array<Record<string, unknown>> }).rules;
+
+  const strictQuicIdx = routeRules.findIndex(
+    (r) =>
+      r.protocol === "quic" &&
+      r.port === 443 &&
+      r.action === "reject" &&
+      Array.isArray(r.process_path_regex) &&
+      r.process_path_regex.some((p: string) => p.includes("cowork-svc\\.exe")),
+  );
+  const strictProxyIdx = routeRules.findIndex(
+    (r) =>
+      r.outbound === "proxy" &&
+      Array.isArray(r.process_path_regex) &&
+      r.process_path_regex.some((p: string) => p.includes("ChatGPT\\.exe")),
+  );
+  const geositeCnIdx = routeRules.findIndex((r) => r.rule_set === "geosite-cn");
+  const geoipCnIdx = routeRules.findIndex((r) => r.rule_set === "geoip-cn");
+  const ideIdx = routeRules.findIndex(
+    (r) =>
+      r.outbound === "proxy" &&
+      Array.isArray(r.process_path_regex) &&
+      r.process_path_regex.some((p: string) => p.includes("Antigravity\\.exe")),
+  );
+
+  assert.ok(strictQuicIdx !== -1);
+  assert.ok(strictProxyIdx > strictQuicIdx);
+  assert.ok(strictProxyIdx < geositeCnIdx);
+  assert.ok(ideIdx > geoipCnIdx);
+
+  const dnsStrictIdx = dnsRules.findIndex(
+    (r) =>
+      r.server === "dns-remote" &&
+      Array.isArray(r.process_path_regex) &&
+      r.process_path_regex.some((p: string) => p.includes("Claude\\.exe")),
+  );
+  const dnsGeositeCnIdx = dnsRules.findIndex((r) => r.rule_set === "geosite-cn");
+  assert.ok(dnsStrictIdx !== -1 && dnsStrictIdx < dnsGeositeCnIdx);
 });

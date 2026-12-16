@@ -471,14 +471,20 @@ test("fakeip is tun-only and keeps domestic dns ahead of the placeholder range",
     (rule) => Array.isArray(rule.domain_suffix) && rule.domain_suffix.includes("direct.example"),
   );
   const catchAll = rules.findIndex(
-    (rule) => rule.server === "dns-fakeip" && !rule.rule_set && !rule.domain_suffix && !rule.clash_mode,
+    (rule) =>
+      rule.server === "dns-fakeip" &&
+      !rule.rule_set &&
+      !rule.domain_suffix &&
+      !rule.clash_mode &&
+      !rule.process_path_regex,
   );
   assert.ok(direct >= 0 && direct < cn);
   assert.ok(cn >= 0 && cn < catchAll);
+  assert.equal((on.dns as { independent_cache?: boolean }).independent_cache, undefined);
   const route = (on.route as { rules: Array<Record<string, unknown>> }).rules;
   const tail = [...route].reverse().find((rule) => rule.action === "resolve");
   assert.equal(tail?.server, "dns-remote");
-  assert.equal(tail?.disable_cache, true);
+  assert.equal(tail?.disable_cache, undefined);
   const tun = (on.inbounds as Array<Record<string, unknown>>).find((item) => item.type === "tun");
   assert.equal((tun?.address as string[])[0], "198.18.0.1/30");
   checkConfig(on, "fakeip");

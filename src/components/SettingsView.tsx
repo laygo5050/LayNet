@@ -334,9 +334,10 @@ export function SettingsView() {
 
         <button
           type="button"
+          disabled={connecting}
           onClick={() => void setExitLock(!exitLock)}
           title="锁定当前具体节点。自动择优和直连都会被拒绝，直到手动解锁。"
-          className="flex items-center justify-between rounded-[22px] bg-white px-3.5 py-2.5 text-left ring-1 ring-black/[0.04] transition hover:ring-black/[0.08] active:scale-[0.99] dark:bg-[#14171F] dark:ring-white/[0.06] cursor-pointer"
+          className="flex items-center justify-between rounded-[22px] bg-white px-3.5 py-2.5 text-left ring-1 ring-black/[0.04] transition hover:ring-black/[0.08] active:scale-[0.99] disabled:opacity-50 dark:bg-[#14171F] dark:ring-white/[0.06] cursor-pointer"
         >
           <span className="whitespace-nowrap text-xs font-semibold text-slate-800 dark:text-slate-100">
             锁定出口

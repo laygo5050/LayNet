@@ -268,6 +268,7 @@ interface EffectiveRuntimeSnapshot {
   brutalDownMbps: number;
   brutalUpMbps: number;
   hy2BbrProfile: Hy2BbrProfile;
+  exitLock: boolean;
 }
 
 export interface TelemetrySessionLike {
@@ -929,6 +930,7 @@ function captureEffectiveSnapshot(state: AppState): EffectiveRuntimeSnapshot {
     brutalDownMbps: state.brutalDownMbps,
     brutalUpMbps: state.brutalUpMbps,
     hy2BbrProfile: state.hy2BbrProfile,
+    exitLock: state.exitLock,
   };
 }
 
@@ -1624,6 +1626,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
           brutalDownMbps: snap.brutalDownMbps,
           brutalUpMbps: snap.brutalUpMbps,
           hy2BbrProfile: snap.hy2BbrProfile,
+          exitLock: snap.exitLock,
           rulesDirty: draftPending,
         };
       });
@@ -4028,25 +4031,61 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
       },
 
       setExitLock: async (enabled) => {
-        if (!enabled) {
-          set({ exitLock: false });
+        if (get().exitLock === enabled) return;
+        if (get().connecting) {
+          get().pushToast("info", "正在应用配置，请稍后再试");
+          return;
+        }
+        if (enabled) {
+          if (get().switchingOutbound || get().outboundUnconfirmed) {
+            get().pushToast("error", "当前节点切换尚未确认，请稍后再锁定出口");
+            return;
+          }
+          const refusal = exitLockEnableRefusal(get());
+          if (refusal) {
+            get().pushToast("error", refusal);
+            return;
+          }
+          if (get().connected) {
+            const applyRefusal = exitLockApplyRefusal(
+              { ...get(), exitLock: true },
+              (node) =>
+                !hasValidProtocolConfig(node) ||
+                shareUriRequiresUnsupportedCertPin(node.rawUri),
+            );
+            if (applyRefusal) {
+              get().pushToast("error", applyRefusal);
+              return;
+            }
+          }
+          clearPendingOutboundSwitch();
+        }
+        const prev = get().exitLock;
+        set({ exitLock: enabled });
+        if (!get().connected) {
           syncTray();
-          get().pushToast("info", "已解除出口锁定");
+          get().pushToast(
+            enabled ? "success" : "info",
+            enabled ? "已锁定当前出口" : "已解除出口锁定",
+          );
           return;
         }
-        if (get().switchingOutbound || get().outboundUnconfirmed) {
-          get().pushToast("error", "当前节点切换尚未确认，请稍后再锁定出口");
+        const status = await get().reloadCoreConfig(true);
+        if (status === "applied") {
+          get().pushToast(
+            enabled ? "success" : "info",
+            enabled ? "已锁定当前出口" : "已解除出口锁定",
+          );
           return;
         }
-        const refusal = exitLockEnableRefusal(get());
-        if (refusal) {
-          get().pushToast("error", refusal);
-          return;
+        if (
+          (status === "failed" || status === "rolled_back") &&
+          !lastEffectiveSnapshot &&
+          get().exitLock !== prev
+        ) {
+          set({ exitLock: prev });
+          syncTray();
         }
-        clearPendingOutboundSwitch();
-        set({ exitLock: true });
-        syncTray();
-        get().pushToast("success", "已锁定当前出口");
       },
 
       releaseLeakGuard: async () => {
