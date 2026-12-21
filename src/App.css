@@ -2,6 +2,72 @@
 
 @custom-variant dark (&:where(.dark, .dark *));
 
+:root {
+  --lg-bg: #f6f7f9;
+  --lg-fg: #0b0b0c;
+  --lg-muted: #66666e;
+  --lg-faint: #8a8b94;
+  --lg-brand: #3291ff;
+  --lg-stage: rgba(10, 20, 40, 0.048);
+  --lg-stage-hover: rgba(10, 20, 40, 0.075);
+  --lg-card-bg: rgba(255, 255, 255, 0.88);
+  --lg-dock-bg: rgba(255, 255, 255, 0.72);
+  --lg-modal-bg: rgba(255, 255, 255, 0.88);
+  --lg-pill-bg: rgba(255, 255, 255, 0.82);
+  --lg-lens-bg: #ffffff;
+  --lg-border: rgba(10, 20, 40, 0.075);
+  --lg-border-strong: rgba(10, 20, 40, 0.14);
+  --lg-rim-top: rgba(255, 255, 255, 0.96);
+  --lg-rim-bottom: rgba(10, 20, 40, 0.03);
+  --lg-shadow-card:
+    inset 0 1px 0 var(--lg-rim-top),
+    inset 0 -1px 0 var(--lg-rim-bottom),
+    0 10px 26px -10px rgba(15, 23, 42, 0.07),
+    0 2px 6px -1px rgba(15, 23, 42, 0.03);
+  --lg-shadow-dock:
+    inset 0 1px 0 var(--lg-rim-top),
+    inset 0 -1px 0 var(--lg-rim-bottom),
+    0 16px 36px -10px rgba(15, 23, 42, 0.09),
+    0 2px 8px rgba(15, 23, 42, 0.03);
+  --lg-shadow-lens:
+    inset 0 1px 0 rgba(255, 255, 255, 0.98),
+    0 2px 7px -1px rgba(15, 23, 42, 0.08),
+    0 1px 2px rgba(15, 23, 42, 0.04);
+  --lg-switch-off: #c6c5c9;
+}
+
+.dark {
+  --lg-bg: #08090b;
+  --lg-fg: #f4f4f6;
+  --lg-muted: #8e8f98;
+  --lg-faint: #6c6d76;
+  --lg-brand: #3291ff;
+  --lg-stage: rgba(255, 255, 255, 0.055);
+  --lg-stage-hover: rgba(255, 255, 255, 0.09);
+  --lg-card-bg: rgba(20, 22, 27, 0.84);
+  --lg-dock-bg: rgba(19, 21, 26, 0.68);
+  --lg-modal-bg: rgba(20, 22, 28, 0.86);
+  --lg-pill-bg: rgba(255, 255, 255, 0.065);
+  --lg-lens-bg: rgba(255, 255, 255, 0.13);
+  --lg-border: rgba(220, 230, 255, 0.085);
+  --lg-border-strong: rgba(220, 230, 255, 0.17);
+  --lg-rim-top: rgba(255, 255, 255, 0.13);
+  --lg-rim-bottom: rgba(255, 255, 255, 0.02);
+  --lg-shadow-card:
+    inset 0 1px 0 var(--lg-rim-top),
+    inset 0 -1px 0 var(--lg-rim-bottom),
+    0 14px 32px -10px rgba(0, 0, 0, 0.5),
+    0 2px 6px rgba(0, 0, 0, 0.28);
+  --lg-shadow-dock:
+    inset 0 1px 0 rgba(255, 255, 255, 0.16),
+    inset 0 -1px 0 var(--lg-rim-bottom),
+    0 18px 40px -10px rgba(0, 0, 0, 0.6);
+  --lg-shadow-lens:
+    inset 0 1px 0 rgba(255, 255, 255, 0.2),
+    0 2px 8px rgba(0, 0, 0, 0.32);
+  --lg-switch-off: #31333a;
+}
+
 @layer base {
   html,
   body,
@@ -11,8 +77,239 @@
     margin: 0;
     padding: 0;
     overflow: hidden;
-    font-family: "Inter", "Segoe UI Variable Text", "Segoe UI", "PingFang SC",
-      "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
+    font-family:
+      "Geist",
+      "Inter",
+      "Segoe UI Variable Text",
+      "Segoe UI",
+      "PingFang SC",
+      "Microsoft YaHei UI",
+      system-ui,
+      -apple-system,
+      sans-serif;
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+  }
+}
+
+/* Liquid Glass 舞台背景：克制环境色漫射，为玻璃高光边缘提供层次且零 GPU 重绘开销 */
+.lg-canvas {
+  background-color: var(--lg-bg);
+  background-image:
+    radial-gradient(90% 55% at 22% -10%, rgba(50, 145, 255, 0.085), transparent 65%),
+    radial-gradient(75% 50% at 88% 108%, rgba(124, 58, 237, 0.055), transparent 65%);
+  color: var(--lg-fg);
+}
+
+.dark .lg-canvas {
+  background-image:
+    radial-gradient(85% 50% at 22% -12%, rgba(50, 145, 255, 0.12), transparent 65%),
+    radial-gradient(70% 50% at 88% 110%, rgba(124, 58, 237, 0.08), transparent 65%);
+}
+
+/* 静态面板卡片：遵循 Liquid Glass 规范，面板本身不使用高频 backdrop-filter，仅靠顶边镜面高光与细边呈现通透质感，节省显存 */
+.lg-card {
+  background: var(--lg-card-bg);
+  border: 1px solid var(--lg-border);
+  box-shadow: var(--lg-shadow-card);
+}
+
+.lg-card-interactive {
+  background: var(--lg-card-bg);
+  border: 1px solid var(--lg-border);
+  box-shadow: var(--lg-shadow-card);
+  transition:
+    border-color 160ms ease,
+    background-color 160ms ease,
+    transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.lg-card-interactive:hover {
+  border-color: var(--lg-border-strong);
+}
+
+.lg-card-interactive:active {
+  transform: scale(0.992);
+}
+
+/* 悬浮玻璃导航坞与弹窗：仅在稀疏浮层启用适度毛玻璃与饱和度增益 */
+.lg-dock {
+  background: var(--lg-dock-bg);
+  backdrop-filter: blur(14px) saturate(155%);
+  -webkit-backdrop-filter: blur(14px) saturate(155%);
+  border: 1px solid var(--lg-border);
+  box-shadow: var(--lg-shadow-dock);
+}
+
+.lg-modal-backdrop {
+  background: rgba(8, 9, 12, 0.38);
+  backdrop-filter: blur(5px);
+  -webkit-backdrop-filter: blur(5px);
+}
+
+.lg-modal {
+  background: var(--lg-modal-bg);
+  backdrop-filter: blur(16px) saturate(160%);
+  -webkit-backdrop-filter: blur(16px) saturate(160%);
+  border: 1px solid var(--lg-border-strong);
+  box-shadow:
+    inset 0 1px 0 var(--lg-rim-top),
+    0 24px 54px -12px rgba(0, 0, 0, 0.28),
+    0 8px 20px -6px rgba(0, 0, 0, 0.14);
+}
+
+/* 交互胶囊按钮（Clear / Tinted Liquid Pill） */
+.lg-pill {
+  background: var(--lg-pill-bg);
+  border: 1px solid var(--lg-border);
+  box-shadow:
+    inset 0 1px 0 var(--lg-rim-top),
+    0 1px 2px rgba(15, 23, 42, 0.03);
+  transition:
+    border-color 150ms ease,
+    background-color 150ms ease,
+    transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.lg-pill:hover:not(:disabled) {
+  border-color: var(--lg-border-strong);
+  background: var(--lg-lens-bg);
+}
+
+.lg-pill:active:not(:disabled) {
+  transform: scale(0.965);
+}
+
+.lg-pill-brand {
+  background: linear-gradient(180deg, #4a9fff 0%, #2484f6 100%);
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  color: #ffffff;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.42),
+    0 6px 16px -4px rgba(50, 145, 255, 0.42);
+  transition:
+    filter 150ms ease,
+    transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.lg-pill-brand:hover:not(:disabled) {
+  filter: brightness(1.05);
+}
+
+.lg-pill-brand:active:not(:disabled) {
+  transform: scale(0.965);
+}
+
+.lg-pill-violet {
+  background: linear-gradient(180deg, #9567ff 0%, #7c3aed 100%);
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  color: #ffffff;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.42),
+    0 6px 16px -4px rgba(124, 58, 237, 0.42);
+  transition:
+    filter 150ms ease,
+    transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.lg-pill-violet:hover:not(:disabled) {
+  filter: brightness(1.05);
+}
+
+.lg-pill-violet:active:not(:disabled) {
+  transform: scale(0.965);
+}
+
+/* 分段胶囊滑轨与折射透镜选中态 */
+.lg-track {
+  background: var(--lg-stage);
+  border: 1px solid var(--lg-border);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.03);
+}
+
+.lg-lens {
+  background: var(--lg-lens-bg);
+  border: 1px solid var(--lg-border);
+  box-shadow: var(--lg-shadow-lens);
+}
+
+/* 凹陷式内嵌舞台与输入框 */
+.lg-stage {
+  background: var(--lg-stage);
+}
+
+.lg-input {
+  background: var(--lg-stage);
+  border: 1px solid transparent;
+  transition:
+    background-color 150ms ease,
+    border-color 150ms ease,
+    box-shadow 150ms ease;
+}
+
+.lg-input:focus {
+  outline: none;
+  background: var(--lg-card-bg);
+  border-color: rgba(50, 145, 255, 0.48);
+  box-shadow:
+    0 0 0 3px rgba(50, 145, 255, 0.14),
+    inset 0 1px 0 var(--lg-rim-top);
+}
+
+/* Liquid Glass 标志性宽胶囊透镜开关（Switch） */
+.lg-switch {
+  position: relative;
+  display: inline-flex;
+  height: 22px;
+  width: 40px;
+  flex-shrink: 0;
+  align-items: center;
+  border-radius: 9999px;
+  padding: 2px;
+  background-color: var(--lg-switch-off);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.12);
+  transition: background-color 180ms ease;
+}
+
+.lg-switch[data-checked="true"] {
+  background-color: #3291ff;
+}
+
+.lg-switch[data-checked="true"][data-tone="violet"] {
+  background-color: #7c3aed;
+}
+
+.lg-switch-knob {
+  height: 18px;
+  width: 21px;
+  border-radius: 9999px;
+  background: linear-gradient(180deg, #ffffff 0%, #f4f6fa 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 1),
+    0 1px 4px rgba(0, 0, 0, 0.22),
+    0 0 0 0.5px rgba(0, 0, 0, 0.04);
+  transform: translateX(0);
+  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.lg-switch[data-checked="true"] .lg-switch-knob {
+  transform: translateX(15px);
+}
+
+/* 后台隐藏窗口或系统减弱动画时彻底冻结过渡与动画帧 */
+.window-hidden *,
+.window-hidden *::before,
+.window-hidden *::after {
+  animation-play-state: paused !important;
+  transition: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
   }
 }
 
@@ -27,18 +324,18 @@
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(148, 163, 184, 0.28);
+  background: rgba(148, 163, 184, 0.26);
   border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(148, 163, 184, 0.5);
+  background: rgba(148, 163, 184, 0.48);
 }
 
 .dark ::-webkit-scrollbar-thumb {
-  background: rgba(100, 116, 139, 0.35);
+  background: rgba(100, 116, 139, 0.34);
 }
 
 .dark ::-webkit-scrollbar-thumb:hover {
-  background: rgba(148, 163, 184, 0.55);
+  background: rgba(148, 163, 184, 0.52);
 }

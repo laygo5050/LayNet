@@ -1,17 +1,25 @@
-import { useEffect } from "react";
+import { Suspense, lazy, useEffect } from "react";
 import "./App.css";
 import { DashboardView } from "./components/DashboardView";
-import { EnvView } from "./components/EnvView";
-import { NodesView } from "./components/NodesView";
-import { SettingsView } from "./components/SettingsView";
 import { Sidebar } from "./components/Sidebar";
 import { ToastContainer } from "./components/ToastContainer";
 import { TunPrivilegeModal } from "./components/TunPrivilegeModal";
 import { useAppStore } from "./store/useAppStore";
 
+const NodesView = lazy(() =>
+  import("./components/NodesView").then((m) => ({ default: m.NodesView })),
+);
+const EnvView = lazy(() =>
+  import("./components/EnvView").then((m) => ({ default: m.EnvView })),
+);
+const SettingsView = lazy(() =>
+  import("./components/SettingsView").then((m) => ({ default: m.SettingsView })),
+);
+
 export default function App() {
   const activeTab = useAppStore((s) => s.activeTab);
   const theme = useAppStore((s) => s.theme);
+  const windowVisible = useAppStore((s) => s.windowVisible);
   const initializeApp = useAppStore((s) => s.initializeApp);
   const setWindowVisible = useAppStore((s) => s.setWindowVisible);
 
@@ -19,7 +27,7 @@ export default function App() {
     void initializeApp();
   }, [initializeApp]);
 
-  // 窗口最小化或切到后台不可见时自动暂停 WebSocket 推送，降低 CPU 与内存占用
+  // 窗口最小化或切到后台不可见时自动暂停 WebSocket 推送与动画帧，降低 CPU 与内存占用
   useEffect(() => {
     const onVisChange = () => {
       setWindowVisible(!document.hidden);
@@ -52,15 +60,28 @@ export default function App() {
           e.preventDefault();
         }
       }}
-      className="flex h-screen w-screen overflow-hidden bg-[#F4F5F8] text-slate-900 dark:bg-[#0B0D11] dark:text-slate-100"
+      className={`lg-canvas flex h-screen w-screen overflow-hidden ${
+        windowVisible ? "" : "window-hidden"
+      }`}
     >
       <Sidebar />
 
       <main className="min-w-0 flex-1 overflow-hidden">
-        {activeTab === "dashboard" && <DashboardView />}
-        {activeTab === "nodes" && <NodesView />}
-        {activeTab === "env" && <EnvView />}
-        {activeTab === "settings" && <SettingsView />}
+        {activeTab === "dashboard" ? (
+          <DashboardView />
+        ) : (
+          <Suspense
+            fallback={
+              <div className="flex h-full items-center justify-center text-xs text-slate-400">
+                加载中...
+              </div>
+            }
+          >
+            {activeTab === "nodes" && <NodesView />}
+            {activeTab === "env" && <EnvView />}
+            {activeTab === "settings" && <SettingsView />}
+          </Suspense>
+        )}
       </main>
 
       <TunPrivilegeModal />

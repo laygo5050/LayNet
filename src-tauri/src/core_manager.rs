@@ -49,8 +49,9 @@ use crate::{
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
-/// 宽松 Go 内存软上限：适配 4 份二进制规则集常驻 + LayTun 系统栈 + 千兆 Hysteria2 QUIC 缓冲，杜绝高速下载时 GC 抖动限速
-const CORE_GO_MEM_LIMIT: &str = "256MiB";
+/// Go 内存软上限与回收步幅：适配规则集常驻 + LayTun 系统栈 + 高速 Hysteria2 QUIC 缓冲，同时抑制空闲堆膨胀
+const CORE_GO_MEM_LIMIT: &str = "144MiB";
+const CORE_GO_GC_PERCENT: &str = "75";
 
 const DEFAULT_READY_TIMEOUT: Duration = Duration::from_millis(15_000);
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(80);
@@ -1240,6 +1241,8 @@ impl CoreDriver for TauriCoreDriver {
                 ])
                 .current_dir(runtime_dir_owned)
                 .env("PATH", &path_env)
+                .env("GOMEMLIMIT", CORE_GO_MEM_LIMIT)
+                .env("GOGC", CORE_GO_GC_PERCENT)
                 .spawn();
             let (mut rx, child) = match spawned {
                 Ok(pair) => pair,
@@ -1344,6 +1347,7 @@ impl CoreDriver for TauriCoreDriver {
             .current_dir(runtime_dir)
             .env("PATH", &path_env)
             .env("GOMEMLIMIT", CORE_GO_MEM_LIMIT)
+            .env("GOGC", CORE_GO_GC_PERCENT)
             .spawn()
             .map_err(|e| format!("启动 laynet-core 失败: {}", e))?;
 

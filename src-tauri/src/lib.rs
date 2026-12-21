@@ -32,6 +32,10 @@ use crate::{
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
+/// WebView2 精简启动参数：关闭无用的 Edge PDF/翻译/SmartScreen/备用渲染进程/后台联网组件，保留窗口遮挡检测以维持后台挂起降耗
+#[cfg(windows)]
+const WEBVIEW2_LOW_MEM_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,BackForwardCache,SpareRendererForSitePerProcess,MediaRouter,OptimizationHints --disable-extensions --disable-component-update --disable-background-networking --disable-sync --renderer-process-limit=1";
+
 const PORTABLE_MARKER_FILE: &str = "portable.flag";
 
 fn detect_portable_data_dir_in(exe_dir: &Path) -> Option<PathBuf> {
@@ -80,6 +84,10 @@ pub fn build_main_window(app: &AppHandle, visible: bool) -> tauri::Result<()> {
         return Ok(());
     };
     let mut builder = WebviewWindowBuilder::from_config(app, win_cfg)?.visible(visible);
+    #[cfg(windows)]
+    {
+        builder = builder.additional_browser_args(WEBVIEW2_LOW_MEM_ARGS);
+    }
     if let Some(dir) = portable_data_dir() {
         let webview_dir = dir.join("webview");
         let _ = fs::create_dir_all(&webview_dir);

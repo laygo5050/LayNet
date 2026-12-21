@@ -278,6 +278,8 @@ export interface TelemetrySessionLike {
     logs: boolean;
   }) => void;
   stop: () => void;
+  /** 重建当前已启用的遥测流。假会话可以不实现。 */
+  reconnect?: () => void;
 }
 
 export interface TelemetryCallbacks {
@@ -374,6 +376,8 @@ export interface AppStoreDependencies {
     nodeTag: string,
     timeout?: number,
   ) => Promise<number>;
+  /** 巡检与睡眠唤醒判断用的时钟。默认 `Date.now`，测试可单独拨动而不推动定时器。 */
+  now?: () => number;
   closeAllClashConnections?: () => Promise<void>;
   settleCachedCoreConfig?: (discardSaved: boolean, expectedConfig?: string) => Promise<void>;
   connectionsSnapshotTimeoutMs?: number;
@@ -427,6 +431,8 @@ export interface AppState extends PersistedAppState {
   /** 已核实的管理员权限残留内核无法结束，界面提供提权重启。 */
   elevatedOrphanBlocked: boolean;
   proxyHijackedBy: string | null;
+  /** 内核仍连接，但当前出站探测失败。仅运行时，不写入持久化。 */
+  egressUnreachable: boolean;
   batchTesting: boolean;
   toasts: ToastItem[];
   certPinPurged: boolean;
@@ -1204,6 +1210,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
     settleCachedCoreConfig:
       deps.settleCachedCoreConfig ?? settleCachedCoreConfig,
     connectionsSnapshotTimeoutMs: deps.connectionsSnapshotTimeoutMs ?? 1500,
+    now: deps.now ?? (() => Date.now()),
   };
 
   let telemetrySession: TelemetrySessionLike | null = null;
@@ -1212,6 +1219,30 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
   let initializedOnce = false;
   let initCompleted = false;
   let lifecycleEpoch = 0;
+  let egressGeneration = 0;
+  let egressProbeRunning = false;
+  let egressBackoff: {
+    timer: ReturnType<typeof setTimeout>;
+    finish: (stillCurrent: boolean) => void;
+  } | null = null;
+  let lastPatrolAt: number | null = null;
+  let egressRoundEndedAt: number | null = null;
+  let readNow = () => Date.now();
+
+  const finishEgressBackoff = (stillCurrent: boolean) => {
+    if (!egressBackoff) return;
+    clearTimeout(egressBackoff.timer);
+    const finish = egressBackoff.finish;
+    egressBackoff = null;
+    finish(stillCurrent);
+  };
+
+  const invalidateEgressRound = () => {
+    egressGeneration += 1;
+    egressProbeRunning = false;
+    finishEgressBackoff(false);
+    egressRoundEndedAt = readNow();
+  };
   let geoCrossCheckEpoch = 0;
   let switchCheckSeq = 0;
   let activeSwitchCheckTarget: string | null = null;
@@ -1393,9 +1424,19 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
       return true;
     };
 
+    const isConnectionsViewActive = (st = get()) =>
+      st.connected &&
+      st.windowVisible &&
+      st.activeTab === "settings" &&
+      st.settingsSubTab === "connections";
+
     const syncTelemetryStreams = () => {
-      if (!telemetrySession) return;
       const s = get();
+      const wantsConnections = isConnectionsViewActive(s);
+      if (!wantsConnections) {
+        telemetryStore.getState().releaseInactiveConnections();
+      }
+      if (!telemetrySession) return;
       if (!s.connected || !s.windowVisible) {
         telemetrySession.configure({
           traffic: false,
@@ -1406,13 +1447,106 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
       }
       telemetrySession.configure({
         traffic: true,
-        connections:
-          s.activeTab === "settings" && s.settingsSubTab === "connections",
+        connections: wantsConnections,
         logs: s.activeTab === "settings" && s.settingsSubTab === "logs",
       });
     };
 
+    readNow = () => resolveDeps.now();
+
+    const EGRESS_PROBE_TAG = "proxy";
+    const EGRESS_PROBE_ATTEMPTS = 3;
+    const EGRESS_PROBE_TIMEOUT_MS = 5000;
+    const EGRESS_BACKOFF_MS = [3_000, 8_000];
+    const EGRESS_RECHECK_MS = 30_000;
+    const WAKE_GAP_MS = 30_000;
+
+    const clearEgressUnreachable = () => {
+      if (get().egressUnreachable) set({ egressUnreachable: false });
+    };
+
+    const waitEgressBackoff = (ms: number, generation: number, epoch: number) =>
+      new Promise<boolean>((resolve) => {
+        const timer = setTimeout(() => {
+          egressBackoff = null;
+          resolve(generation === egressGeneration && epoch === lifecycleEpoch);
+        }, ms);
+        egressBackoff = {
+          timer,
+          finish: (stillCurrent) => resolve(stillCurrent),
+        };
+      });
+
+    function beginEgressProbe() {
+      const state = get();
+      if (!state.connected || state.connecting || !state.windowVisible) return;
+      if (state.routingMode === "direct") {
+        invalidateEgressRound();
+        clearEgressUnreachable();
+        return;
+      }
+      if (egressProbeRunning) return;
+      const generation = ++egressGeneration;
+      const epoch = lifecycleEpoch;
+      egressProbeRunning = true;
+      void (async () => {
+        try {
+          for (let attempt = 0; attempt < EGRESS_PROBE_ATTEMPTS; attempt += 1) {
+            if (generation !== egressGeneration || epoch !== lifecycleEpoch) return;
+            const live = get();
+            if (!live.connected || live.connecting || !live.windowVisible) return;
+            if (live.routingMode === "direct") {
+              clearEgressUnreachable();
+              return;
+            }
+            let delay = -1;
+            try {
+              delay = await resolveDeps.measureNodeHttp204Delay(
+                EGRESS_PROBE_TAG,
+                EGRESS_PROBE_TIMEOUT_MS,
+              );
+            } catch {
+              delay = -1;
+            }
+            if (generation !== egressGeneration || epoch !== lifecycleEpoch) return;
+            const after = get();
+            if (!after.connected || !after.windowVisible) return;
+            if (after.routingMode === "direct") {
+              clearEgressUnreachable();
+              return;
+            }
+            if (delay > 0) {
+              clearEgressUnreachable();
+              return;
+            }
+            if (attempt < EGRESS_PROBE_ATTEMPTS - 1) {
+              const stillCurrent = await waitEgressBackoff(
+                EGRESS_BACKOFF_MS[attempt] ?? 0,
+                generation,
+                epoch,
+              );
+              if (!stillCurrent) return;
+            }
+          }
+          if (generation !== egressGeneration || epoch !== lifecycleEpoch) return;
+          const done = get();
+          if (!done.connected || !done.windowVisible || done.routingMode === "direct") {
+            if (done.routingMode === "direct") clearEgressUnreachable();
+            return;
+          }
+          set({ egressUnreachable: true });
+        } finally {
+          if (generation === egressGeneration) {
+            egressProbeRunning = false;
+            egressRoundEndedAt = resolveDeps.now();
+          }
+        }
+      })();
+    }
+
     const startTelemetry = () => {
+      // 新会话的第一次巡检不能继承上一轮连接的时间基准。
+      lastPatrolAt = null;
       stopTelemetryAndTimers();
       telemetrySession = resolveDeps.createTelemetrySession({
         onTraffic: (up, down) => {
@@ -1434,13 +1568,23 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
 
       void resolveDeps.fetchConnectionsSnapshot().then((snap) => {
         if (!snap || !get().connected) return;
-        telemetryStore
-          .getState()
-          .applyConnectionsSnapshot(
-            snap.connections,
-            snap.uploadTotal,
-            snap.downloadTotal,
-          );
+        if (isConnectionsViewActive()) {
+          telemetryStore
+            .getState()
+            .applyConnectionsSnapshot(
+              snap.connections,
+              snap.uploadTotal,
+              snap.downloadTotal,
+            );
+        } else {
+          telemetryStore
+            .getState()
+            .applyConnectionsSummary(
+              snap.connections.length,
+              snap.uploadTotal,
+              snap.downloadTotal,
+            );
+        }
       });
 
       let winnerGuardInFlight = false;
@@ -1450,6 +1594,28 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
         try {
           const st = get();
           if (!st.connected) return;
+          const polledAt = resolveDeps.now();
+          const previousPatrolAt = lastPatrolAt;
+          lastPatrolAt = polledAt;
+          // 隐藏时定时器会被节流到分钟级，不能把这种间隔当成睡眠唤醒。
+          if (
+            st.windowVisible &&
+            previousPatrolAt !== null &&
+            polledAt - previousPatrolAt >= WAKE_GAP_MS
+          ) {
+            telemetrySession?.reconnect?.();
+            beginEgressProbe();
+          }
+          if (
+            st.windowVisible &&
+            st.egressUnreachable &&
+            st.routingMode !== "direct" &&
+            !egressProbeRunning &&
+            egressRoundEndedAt !== null &&
+            polledAt - egressRoundEndedAt >= EGRESS_RECHECK_MS
+          ) {
+            beginEgressProbe();
+          }
           if (watchSelector && !st.connecting) void reconcileSelector();
           if (!st.windowVisible) return;
 
@@ -1477,8 +1643,8 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
               if (snap && get().connected) {
                 telemetryStore
                   .getState()
-                  .applyConnectionsSnapshot(
-                    snap.connections,
+                  .applyConnectionsSummary(
+                    snap.connections.length,
                     snap.uploadTotal,
                     snap.downloadTotal,
                   );
@@ -1650,6 +1816,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
           lastConnected: false,
           autoWinnerNode: null,
           proxyHijackedBy: null,
+          egressUnreachable: false,
         });
       }
       syncTray();
@@ -2115,6 +2282,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
       elevationModalMode: "tun",
       elevatedOrphanBlocked: false,
       proxyHijackedBy: null,
+      egressUnreachable: false,
       batchTesting: false,
       toasts: [],
       certPinPurged: false,
@@ -2142,8 +2310,17 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
       setWindowVisible: (visible) => {
         set({ windowVisible: visible });
         syncTelemetryStreams();
-        if (visible && initCompleted && !get().connecting) {
+        lastPatrolAt = resolveDeps.now();
+        if (!visible) {
+          invalidateEgressRound();
+          telemetryStore.getState().clearInstantTraffic();
+          return;
+        }
+        if (initCompleted && !get().connecting) {
           void get().refreshStaleSubscriptions();
+        }
+        if (get().connected && !get().connecting) {
+          beginEgressProbe();
         }
       },
       setTheme: (theme) => set({ theme }),
@@ -2238,7 +2415,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
         }
         if (!staleTimer) {
           staleTimer = setInterval(() => {
-            if (get().windowVisible) void get().refreshStaleSubscriptions();
+            void get().refreshStaleSubscriptions();
           }, 60 * 60 * 1000);
         }
         const coldBlockedEarly = Boolean(
@@ -2259,7 +2436,11 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
           get().autoRefreshSubs &&
           get().subscriptions.length > 0 &&
           !deferSubRefresh;
-        if (!coldFullRefresh && !deferSubRefresh) void get().refreshStaleSubscriptions();
+        const refreshStaleAfterAttach =
+          ctx.coreRunning && !coldFullRefresh && !deferSubRefresh;
+        if (!coldFullRefresh && !deferSubRefresh && !ctx.coreRunning) {
+          void get().refreshStaleSubscriptions();
+        }
 
         const guardStatus = await resolveDeps.getLeakGuardStatus().catch(() => ({
           armed: false,
@@ -2304,6 +2485,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
             if (!attachingToCore && !get().connected) return;
             attachingToCore = false;
             lifecycleEpoch++;
+            invalidateEgressRound();
             stopTelemetryAndTimers();
             clearEffectiveSnapshot();
             resetOutboundSession();
@@ -2320,6 +2502,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
               lastConnected: false,
               autoWinnerNode: null,
               proxyHijackedBy: null,
+              egressUnreachable: false,
               leakGuardIntercepting: intercepting,
             });
             void refreshLeakGuardStatus();
@@ -2379,21 +2562,46 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
 
         // 场景 0: 从托盘重新唤醒销毁后的 WebView2 窗口且内核仍在运行
         if (ctx.coreRunning) {
-          const [modeResult, snap, winner] = await Promise.all([
-            resolveDeps.fetchCurrentRoutingMode().then(
-              (mode) => ({ mode, unauthorized: false }),
-              (err: unknown) => ({
-                mode: null as RoutingMode | null,
-                unauthorized: err instanceof ClashUnauthorizedError,
-              }),
-            ),
-            resolveDeps.fetchConnectionsSnapshot(),
-            resolveDeps.queryAutoWinnerNode(),
-          ]);
+          let modeResult: { mode: RoutingMode | null; unauthorized: boolean } = {
+            mode: null,
+            unauthorized: false,
+          };
+          let snap: Awaited<ReturnType<typeof resolveDeps.fetchConnectionsSnapshot>> =
+            null;
+          let winner: string | null = null;
+          for (let attempt = 0; attempt < 3; attempt += 1) {
+            if (!attachingToCore) return;
+            const read = await Promise.all([
+              resolveDeps.fetchCurrentRoutingMode().then(
+                (mode) => ({ mode, unauthorized: false }),
+                (err: unknown) => ({
+                  mode: null as RoutingMode | null,
+                  unauthorized: err instanceof ClashUnauthorizedError,
+                }),
+              ),
+              resolveDeps.fetchConnectionsSnapshot(),
+              resolveDeps.queryAutoWinnerNode(),
+            ]);
+            if (!attachingToCore) return;
+            modeResult = read[0];
+            snap = read[1];
+            winner = read[2];
+            if (modeResult.unauthorized) break;
+            if (modeResult.mode !== null || snap !== null) break;
+            if (attempt < 2) {
+              await new Promise<void>((resolve) => setTimeout(resolve, 500));
+              if (!attachingToCore) return;
+            }
+          }
           if (!attachingToCore) return;
-          if (modeResult.unauthorized) {
+          const apiUnreachable =
+            !modeResult.unauthorized && modeResult.mode === null && snap === null;
+          if (modeResult.unauthorized || apiUnreachable) {
             attachingToCore = false;
             await get().connectCore();
+            if (refreshStaleAfterAttach && get().connected) {
+              void get().refreshStaleSubscriptions();
+            }
             return;
           }
           attachingToCore = false;
@@ -2411,22 +2619,35 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
             tunMode: ctx.tunMode,
             routingMode: nextMode,
             autoWinnerNode: winner,
+            egressUnreachable: false,
           });
           commitEffectiveSnapshot(captureEffectiveSnapshot(get()));
           if (snap) {
-            telemetryStore
-              .getState()
-              .applyConnectionsSnapshot(
-                snap.connections,
-                snap.uploadTotal,
-                snap.downloadTotal,
-              );
+            if (isConnectionsViewActive()) {
+              telemetryStore
+                .getState()
+                .applyConnectionsSnapshot(
+                  snap.connections,
+                  snap.uploadTotal,
+                  snap.downloadTotal,
+                );
+            } else {
+              telemetryStore
+                .getState()
+                .applyConnectionsSummary(
+                  snap.connections.length,
+                  snap.uploadTotal,
+                  snap.downloadTotal,
+                );
+            }
           }
           startTelemetry();
+          if (nextMode !== "direct") beginEgressProbe();
           syncTray();
           if (ctx.pendingExitError) {
             toastPendingExit(ctx.pendingExitError, false);
           }
+          if (refreshStaleAfterAttach) void get().refreshStaleSubscriptions();
           return;
         }
 
@@ -2578,6 +2799,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
         }
 
         const myEpoch = ++lifecycleEpoch;
+        invalidateEgressRound();
         resetOutboundSession();
         set({ connecting: true });
 
@@ -2695,6 +2917,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
       disconnectCore: async (options) => {
         const wasConnectedOrConnecting = get().connected || get().connecting;
         lifecycleEpoch++;
+        invalidateEgressRound();
         stopTelemetryAndTimers();
         clearEffectiveSnapshot();
         resetOutboundSession();
@@ -2718,6 +2941,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
             lastConnected: false,
             autoWinnerNode: null,
             proxyHijackedBy: null,
+            egressUnreachable: false,
           });
           syncTray();
           const status = await resolveDeps.getLeakGuardStatus().catch(() => ({
@@ -2767,7 +2991,9 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
         }
 
         const s = get();
+        const wasUnreachable = s.egressUnreachable;
         const myEpoch = ++lifecycleEpoch;
+        invalidateEgressRound();
         resetOutboundSession(true);
         set({ connecting: true });
 
@@ -2822,6 +3048,14 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
             });
             commitEffectiveSnapshot(sent);
             startTelemetry();
+            if (
+              wasUnreachable &&
+              get().connected &&
+              get().windowVisible &&
+              get().routingMode !== "direct"
+            ) {
+              beginEgressProbe();
+            }
             await refreshLeakGuardStatus();
             syncTray();
             if (!silentToast) {
@@ -3090,9 +3324,15 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
           invalidateGeoCrossCheck();
           set({ routingMode: mode });
         }
+        const clearDirectEgress = () => {
+          if (get().routingMode !== "direct") return;
+          invalidateEgressRound();
+          clearEgressUnreachable();
+        };
         if (connected) {
           try {
             await resolveDeps.patchClashRoutingMode(mode);
+            clearDirectEgress();
             if (lastEffectiveSnapshot) {
               lastEffectiveSnapshot.routingMode = mode;
               refreshEffectivePolicySummary(true);
@@ -3115,6 +3355,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
             get().pushToast("error", msg);
           }
         } else {
+          clearDirectEgress();
           syncTray();
         }
       },
@@ -4172,6 +4413,8 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
 
   const dispose = () => {
     lifecycleEpoch++;
+    invalidateEgressRound();
+    lastPatrolAt = null;
     selectorSession.abort();
     if (staleTimer) {
       clearInterval(staleTimer);

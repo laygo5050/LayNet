@@ -152,8 +152,12 @@ export async function patchClashRoutingMode(mode: RoutingMode): Promise<void> {
  * 读取当前运行中内核的实际分流模式（用于从托盘重建窗口时无感同步）
  */
 export async function fetchCurrentRoutingMode(): Promise<RoutingMode | null> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 1500);
   try {
-    const res = await clashFetch(`${CLASH_HTTP_BASE}/configs`);
+    const res = await clashFetch(`${CLASH_HTTP_BASE}/configs`, {
+      signal: ctrl.signal,
+    });
     if (!res.ok) return null;
     const data = (await res.json()) as { mode?: string };
     const m = (data.mode || "").toLowerCase();
@@ -164,6 +168,8 @@ export async function fetchCurrentRoutingMode(): Promise<RoutingMode | null> {
   } catch (err) {
     if (err instanceof ClashUnauthorizedError) throw err;
     return null;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -316,6 +322,8 @@ export class ClashTelemetrySession {
   private trafficTimer: ReturnType<typeof setTimeout> | null = null;
   private connTimer: ReturnType<typeof setTimeout> | null = null;
   private logTimer: ReturnType<typeof setTimeout> | null = null;
+  private trafficIdleTimer: ReturnType<typeof setTimeout> | null = null;
+  private connIdleTimer: ReturnType<typeof setTimeout> | null = null;
 
   private callbacks: ClashStreamCallbacks;
 
@@ -331,6 +339,34 @@ export class ClashTelemetrySession {
 
   stop(): void {
     this.configure({ traffic: false, connections: false, logs: false });
+  }
+
+  /** 重建当前已启用的流。未启用的流保持关闭。 */
+  reconnect(): void {
+    if (this.trafficEnabled) this.connectTraffic();
+    if (this.connEnabled) this.connectConnections();
+    if (this.logEnabled) this.connectLogs();
+  }
+
+  private clearIdleTimer(kind: "traffic" | "conn"): void {
+    if (kind === "traffic") {
+      if (this.trafficIdleTimer) clearTimeout(this.trafficIdleTimer);
+      this.trafficIdleTimer = null;
+      return;
+    }
+    if (this.connIdleTimer) clearTimeout(this.connIdleTimer);
+    this.connIdleTimer = null;
+  }
+
+  private armIdleTimer(kind: "traffic" | "conn", reconnect: () => void): void {
+    this.clearIdleTimer(kind);
+    const timer = setTimeout(() => {
+      if (kind === "traffic") this.trafficIdleTimer = null;
+      else this.connIdleTimer = null;
+      reconnect();
+    }, 10_000);
+    if (kind === "traffic") this.trafficIdleTimer = timer;
+    else this.connIdleTimer = timer;
   }
 
   private safeClose(ws: WebSocket | null): void {
@@ -351,6 +387,7 @@ export class ClashTelemetrySession {
     if (!enable) {
       if (this.trafficTimer) clearTimeout(this.trafficTimer);
       this.trafficTimer = null;
+      this.clearIdleTimer("traffic");
       this.safeClose(this.trafficWs);
       this.trafficWs = null;
       return;
@@ -364,6 +401,7 @@ export class ClashTelemetrySession {
     if (!enable) {
       if (this.connTimer) clearTimeout(this.connTimer);
       this.connTimer = null;
+      this.clearIdleTimer("conn");
       this.safeClose(this.connWs);
       this.connWs = null;
       return;
@@ -386,11 +424,17 @@ export class ClashTelemetrySession {
 
   private connectTraffic(): void {
     if (!this.trafficEnabled) return;
+    if (this.trafficTimer) {
+      clearTimeout(this.trafficTimer);
+      this.trafficTimer = null;
+    }
     this.safeClose(this.trafficWs);
     try {
       const ws = new WebSocket(clashWsUrl("/traffic"));
       this.trafficWs = ws;
+      this.armIdleTimer("traffic", () => this.connectTraffic());
       ws.onmessage = (ev) => {
+        this.armIdleTimer("traffic", () => this.connectTraffic());
         try {
           const parsed = JSON.parse(String(ev.data)) as {
             up?: number;
@@ -403,6 +447,7 @@ export class ClashTelemetrySession {
       };
       ws.onclose = () => {
         if (!this.trafficEnabled) return;
+        if (this.trafficTimer) clearTimeout(this.trafficTimer);
         this.trafficTimer = setTimeout(() => this.connectTraffic(), 1500);
       };
     } catch {
@@ -414,11 +459,17 @@ export class ClashTelemetrySession {
 
   private connectConnections(): void {
     if (!this.connEnabled) return;
+    if (this.connTimer) {
+      clearTimeout(this.connTimer);
+      this.connTimer = null;
+    }
     this.safeClose(this.connWs);
     try {
       const ws = new WebSocket(clashWsUrl("/connections"));
       this.connWs = ws;
+      this.armIdleTimer("conn", () => this.connectConnections());
       ws.onmessage = (ev) => {
+        this.armIdleTimer("conn", () => this.connectConnections());
         try {
           const parsed = JSON.parse(String(ev.data)) as {
             connections?: ClashConnection[] | null;
@@ -436,6 +487,7 @@ export class ClashTelemetrySession {
       };
       ws.onclose = () => {
         if (!this.connEnabled) return;
+        if (this.connTimer) clearTimeout(this.connTimer);
         this.connTimer = setTimeout(() => this.connectConnections(), 1500);
       };
     } catch {
@@ -447,6 +499,10 @@ export class ClashTelemetrySession {
 
   private connectLogs(): void {
     if (!this.logEnabled) return;
+    if (this.logTimer) {
+      clearTimeout(this.logTimer);
+      this.logTimer = null;
+    }
     this.safeClose(this.logWs);
     try {
       const ws = new WebSocket(clashWsUrl("/logs?level=info"));
@@ -471,6 +527,7 @@ export class ClashTelemetrySession {
       };
       ws.onclose = () => {
         if (!this.logEnabled) return;
+        if (this.logTimer) clearTimeout(this.logTimer);
         this.logTimer = setTimeout(() => this.connectLogs(), 1500);
       };
     } catch {

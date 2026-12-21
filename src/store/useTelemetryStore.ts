@@ -50,17 +50,28 @@ export interface TelemetryState {
   traffic: TrafficStats;
   trafficHistory: { up: number; down: number }[];
   connections: ClashConnection[];
+  connectionCount: number;
   logs: CoreLogEntry[];
   monitoringStartedAt: number;
   networkEvents: NetworkEventEntry[];
   eventCounts: NetworkEventCounts;
 
   pushTrafficTick: (up: number, down: number, liveConnStream: boolean) => void;
+  /** 窗口隐藏时清掉瞬时速率，累计流量保留。 */
+  clearInstantTraffic: () => void;
   applyConnectionsSnapshot: (
     connections: ClashConnection[],
     uploadTotal: number,
     downloadTotal: number,
   ) => void;
+  /** 仅同步连接计数与累计流量，立即释放连接明细对象数组以节省堆内存。 */
+  applyConnectionsSummary: (
+    connectionCount: number,
+    uploadTotal: number,
+    downloadTotal: number,
+  ) => void;
+  /** 离开连接明细视图或隐藏窗口时释放连接对象数组，保留计数。 */
+  releaseInactiveConnections: () => void;
   appendLogEntry: (entry: CoreLogEntry) => void;
   appendNetworkEvent: (event: {
     type: NetworkEventType;
@@ -84,6 +95,7 @@ export function createTelemetryStore() {
     traffic: { up: 0, down: 0, upTotal: 0, downTotal: 0 },
     trafficHistory: createEmptyTrafficHistory(),
     connections: [],
+    connectionCount: 0,
     logs: [],
     monitoringStartedAt: Date.now(),
     networkEvents: [],
@@ -112,15 +124,37 @@ export function createTelemetryStore() {
         };
       }),
 
+    clearInstantTraffic: () =>
+      set((prev) => ({
+        traffic: { ...prev.traffic, up: 0, down: 0 },
+      })),
+
     applyConnectionsSnapshot: (connections, uploadTotal, downloadTotal) =>
       set((prev) => ({
         connections,
+        connectionCount: connections.length,
         traffic: {
           ...prev.traffic,
           upTotal: uploadTotal,
           downTotal: downloadTotal,
         },
       })),
+
+    applyConnectionsSummary: (connectionCount, uploadTotal, downloadTotal) =>
+      set((prev) => ({
+        connections: prev.connections.length === 0 ? prev.connections : [],
+        connectionCount,
+        traffic: {
+          ...prev.traffic,
+          upTotal: uploadTotal,
+          downTotal: downloadTotal,
+        },
+      })),
+
+    releaseInactiveConnections: () =>
+      set((prev) =>
+        prev.connections.length === 0 ? prev : { connections: [] },
+      ),
 
     appendLogEntry: (entry) =>
       set((prev) => ({
@@ -198,6 +232,7 @@ export function createTelemetryStore() {
         traffic: { up: 0, down: 0, upTotal: 0, downTotal: 0 },
         trafficHistory: createEmptyTrafficHistory(),
         connections: [],
+        connectionCount: 0,
       }),
 
     clearLogs: () => set({ logs: [] }),

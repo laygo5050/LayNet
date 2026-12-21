@@ -12,20 +12,20 @@ export function ToastContainer() {
       {toasts.map((t) => (
         <div
           key={t.id}
-          className="pointer-events-auto flex items-center gap-2 rounded-full bg-slate-900/92 px-4 py-2 text-xs font-medium text-white shadow-lg backdrop-blur-md dark:bg-white/95 dark:text-slate-900"
+          className="lg-dock pointer-events-auto flex items-center gap-2 rounded-full px-4 py-2 text-xs font-medium text-slate-900 dark:text-slate-100"
         >
           {t.type === "success" ? (
-            <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400 dark:text-emerald-600" />
+            <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
           ) : t.type === "error" ? (
-            <AlertCircle className="h-3.5 w-3.5 shrink-0 text-rose-400 dark:text-rose-600" />
+            <AlertCircle className="h-3.5 w-3.5 shrink-0 text-rose-500" />
           ) : (
-            <Info className="h-3.5 w-3.5 shrink-0 text-blue-400 dark:text-blue-600" />
+            <Info className="h-3.5 w-3.5 shrink-0 text-[#3291ff]" />
           )}
           <span
             className={
               t.type === "error"
                 ? "max-w-[min(480px,70vw)] wrap-anywhere select-text"
-                : "max-w-[340px] truncate"
+                : "max-w-[360px] truncate"
             }
           >
             {t.message}
@@ -33,7 +33,7 @@ export function ToastContainer() {
           <button
             type="button"
             onClick={() => dismissToast(t.id)}
-            className="ml-0.5 shrink-0 rounded-full p-0.5 opacity-60 hover:opacity-100 cursor-pointer"
+            className="ml-0.5 shrink-0 rounded-full p-0.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
           >
             <X className="h-3 w-3" />
           </button>

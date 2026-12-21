@@ -1,4 +1,7 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Mutex, OnceLock,
+};
 
 use serde::{Deserialize, Serialize};
 use tauri::{
@@ -21,7 +24,7 @@ pub const TRAY_ID: &str = "laynet-main-tray";
 /// 全局退出标记：仅当用户主动点击「彻底退出」或 UAC 提权重启时置 true，防止销毁 WebView2 窗口时误退应用
 pub static APP_QUITTING: AtomicBool = AtomicBool::new(false);
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TraySyncPayload {
     pub connected: bool,
@@ -60,21 +63,20 @@ impl Default for TraySyncPayload {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum TrayBadgeKind {
     Disconnected,
     SysProxy,
     TunMode,
 }
 
-/// 动态渲染 32x32 抗锯齿三态托盘图标（未连接灰 / 系统代理翠蓝 / TUN 模式电光紫青）
-fn build_tray_icon(kind: TrayBadgeKind) -> Image<'static> {
+fn render_tray_rgba(kind: TrayBadgeKind) -> Vec<u8> {
     let size: usize = 32;
     let mut rgba = vec![0u8; size * size * 4];
 
     let (bg_r, bg_g, bg_b, dot_r, dot_g, dot_b) = match kind {
         TrayBadgeKind::Disconnected => (100u8, 116u8, 139u8, 203u8, 213u8, 225u8),
-        TrayBadgeKind::SysProxy => (37u8, 99u8, 235u8, 52u8, 211u8, 153u8),
+        TrayBadgeKind::SysProxy => (50u8, 145u8, 255u8, 52u8, 211u8, 153u8),
         TrayBadgeKind::TunMode => (124u8, 58u8, 237u8, 34u8, 211u8, 238u8),
     };
 
@@ -117,7 +119,37 @@ fn build_tray_icon(kind: TrayBadgeKind) -> Image<'static> {
         }
     }
 
-    Image::new_owned(rgba, size as u32, size as u32)
+    rgba
+}
+
+/// 复用预渲染 32x32 抗锯齿三态托盘位图，避免每次状态同步重复浮点光栅化
+fn build_tray_icon(kind: TrayBadgeKind) -> Image<'static> {
+    static ICON_CACHE: OnceLock<[Vec<u8>; 3]> = OnceLock::new();
+    let cache = ICON_CACHE.get_or_init(|| {
+        [
+            render_tray_rgba(TrayBadgeKind::Disconnected),
+            render_tray_rgba(TrayBadgeKind::SysProxy),
+            render_tray_rgba(TrayBadgeKind::TunMode),
+        ]
+    });
+    let slot = match kind {
+        TrayBadgeKind::Disconnected => 0,
+        TrayBadgeKind::SysProxy => 1,
+        TrayBadgeKind::TunMode => 2,
+    };
+    Image::new(&cache[slot], 32, 32)
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct CachedTrayVisual {
+    badge: TrayBadgeKind,
+    tooltip: &'static str,
+    menu_key: (bool, bool, bool, String, Option<String>, bool, bool),
+}
+
+fn tray_visual_cache() -> &'static Mutex<Option<CachedTrayVisual>> {
+    static CACHE: OnceLock<Mutex<Option<CachedTrayVisual>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
 }
 
 pub fn terminal_proxy_command_for(shell: Option<&str>) -> &'static str {
@@ -418,6 +450,9 @@ fn release_leak_guard_from_tray(app: &AppHandle) {
 }
 
 pub fn init_tray(app: &AppHandle) -> tauri::Result<()> {
+    if let Ok(mut cached) = tray_visual_cache().lock() {
+        *cached = None;
+    }
     let initial = TraySyncPayload::default();
     let menu = build_tray_menu(app, &initial)?;
     let icon = build_tray_icon(TrayBadgeKind::Disconnected);
@@ -483,10 +518,40 @@ pub fn sync_tray_visuals(app: &AppHandle, payload: &TraySyncPayload) -> Result<(
         (TrayBadgeKind::Disconnected, "LayNet · 未连接")
     };
 
-    let _ = tray.set_icon(Some(build_tray_icon(badge)));
-    let _ = tray.set_tooltip(Some(status_text));
-    if let Ok(menu) = build_tray_menu(app, payload) {
-        let _ = tray.set_menu(Some(menu));
+    let menu_key = (
+        payload.connected,
+        payload.sys_proxy,
+        payload.tun_mode,
+        payload.routing_mode.clone(),
+        payload.active_node.clone(),
+        payload.exit_lock,
+        payload.leak_guard_armed,
+    );
+
+    let (need_icon, need_tooltip, need_menu) = if let Ok(mut guard) = tray_visual_cache().lock() {
+        let icon_changed = guard.as_ref().map(|c| c.badge) != Some(badge);
+        let tip_changed = guard.as_ref().map(|c| c.tooltip) != Some(status_text);
+        let menu_changed = guard.as_ref().map(|c| &c.menu_key) != Some(&menu_key);
+        *guard = Some(CachedTrayVisual {
+            badge,
+            tooltip: status_text,
+            menu_key,
+        });
+        (icon_changed, tip_changed, menu_changed)
+    } else {
+        (true, true, true)
+    };
+
+    if need_icon {
+        let _ = tray.set_icon(Some(build_tray_icon(badge)));
+    }
+    if need_tooltip {
+        let _ = tray.set_tooltip(Some(status_text));
+    }
+    if need_menu {
+        if let Ok(menu) = build_tray_menu(app, payload) {
+            let _ = tray.set_menu(Some(menu));
+        }
     }
 
     Ok(())
