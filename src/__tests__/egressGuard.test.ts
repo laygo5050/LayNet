@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { StateStorage } from "zustand/middleware";
 import { buildSingBoxConfig } from "../lib/configBuilder";
+import { readPrivacySettings } from "../lib/strictPrivacy";
 import {
   autostartAfterToggle,
   buildProtectionChecklist,
@@ -123,7 +124,78 @@ test("legacy persisted state defaults both new switches to off", () => {
   const migrated = migratePersistedState({ routingMode: "rule", tunMode: true }, 3);
   assert.equal(migrated.leakGuard, false);
   assert.equal(migrated.exitLock, false);
+  assert.equal(migrated.privacy?.enabled, false);
   assert.equal(PERSIST_SCHEMA_VERSION, 4);
+});
+
+test("strict privacy commits a protected session, rejects downgrades and keeps the last list on failure", async () => {
+  const node = parseSingleShareUri(NODE_URI)!;
+  const harness = appliedRequests();
+  let fail = false;
+  harness.deps.applyLayNetCoreConfig = async (req) => {
+    harness.requests.push(req);
+    return fail
+      ? { status: "rolled_back", runningAfter: true, failureStage: "precheck" }
+      : { status: "applied", runningAfter: true };
+  };
+  const app = createAppStore(harness.deps);
+  const state = app.useStore.getState;
+  try {
+    const privacy = { ...readPrivacySettings(), enabled: true, exceptions: "desk.example" };
+    assert.equal(await state().savePrivacy(privacy), false);
+    app.useStore.setState({ nodes: [node], selectedOutbound: node.id, connected: true, tunMode: true, sysProxy: false });
+    assert.equal(await state().savePrivacy(privacy), true);
+    const req = harness.requests.at(-1)!;
+    assert.ok(req.strictPrivacy && req.tunMode && req.leakGuard && req.exitLock && !req.sysProxy);
+    assert.equal(req.routingMode, "global");
+    assert.ok(state().effectivePolicy?.strictPrivacy);
+    assert.equal(JSON.stringify(state().effectivePolicy).includes("desk.example"), false);
+    await state().toggleTunMode("tray");
+    await state().toggleSysProxy();
+    await state().setLeakGuard(false);
+    await state().setExitLock(false);
+    await state().setFakeIpEnabled(false);
+    await state().setDnsLeakProtection(false);
+    await state().setRoutingMode("direct", "tray");
+    await state().selectOutbound("auto");
+    assert.ok(state().tunMode && state().exitLock && state().leakGuard && state().fakeIpEnabled && state().dnsLeakProtection);
+    assert.equal(state().selectedOutbound, node.id);
+    assert.equal(state().routingMode, "global");
+    assert.equal(harness.requests.length, 1);
+    fail = true;
+    assert.equal(await state().savePrivacy({ ...privacy, apps: [], exceptions: "new.example" }), false);
+    assert.deepEqual(state().privacy, privacy);
+    fail = false;
+    assert.equal(await state().savePrivacy({ ...privacy, enabled: false }), true);
+    assert.equal(state().privacy.enabled, false);
+    assert.ok(state().exitLock && state().leakGuard);
+  } finally {
+    app.dispose();
+  }
+});
+
+test("offline privacy edits invalidate tray cache and survive restart without reselecting removed apps", async () => {
+  const harness = appliedRequests();
+  const node = parseSingleShareUri(NODE_URI)!;
+  let invalidated = false;
+  harness.deps.settleCachedCoreConfig = async (discard, expected) => { invalidated = !discard && !expected; };
+  const app = createAppStore(harness.deps);
+  app.useStore.setState({ nodes: [node], selectedOutbound: node.id, tunMode: true, sysProxy: false });
+  assert.ok(await app.useStore.getState().savePrivacy({
+    enabled: true, apps: ["elink"], exceptions: "https://oa.example/path?secret=remove",
+  }));
+  assert.ok(invalidated);
+  app.dispose();
+  const restored = createAppStore(harness.deps);
+  try {
+    const state = restored.useStore.getState();
+    assert.deepEqual(state.privacy, { enabled: true, apps: ["elink"], exceptions: "oa.example" });
+    assert.ok(state.exitLock && state.leakGuard && state.tunMode && !state.sysProxy);
+    await state.connectCore();
+    assert.equal(harness.requests.at(-1)?.strictPrivacy, true);
+  } finally {
+    restored.dispose();
+  }
 });
 
 test("connect request carries leakGuard and exitLock without changing a locked node to auto", async () => {

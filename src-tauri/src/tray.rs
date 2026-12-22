@@ -41,6 +41,8 @@ pub struct TraySyncPayload {
     pub leak_guard: bool,
     #[serde(default)]
     pub exit_lock: bool,
+    #[serde(default)]
+    pub strict_privacy: bool,
     /// 事实源在 CoreManager。前端载荷里的值会被忽略。
     #[serde(default)]
     pub leak_guard_armed: bool,
@@ -58,6 +60,7 @@ impl Default for TraySyncPayload {
             terminal_shell: None,
             leak_guard: false,
             exit_lock: false,
+            strict_privacy: false,
             leak_guard_armed: false,
         }
     }
@@ -144,7 +147,7 @@ fn build_tray_icon(kind: TrayBadgeKind) -> Image<'static> {
 struct CachedTrayVisual {
     badge: TrayBadgeKind,
     tooltip: &'static str,
-    menu_key: (bool, bool, bool, String, Option<String>, bool, bool),
+    menu_key: (bool, bool, bool, String, Option<String>, bool, bool, bool),
 }
 
 fn tray_visual_cache() -> &'static Mutex<Option<CachedTrayVisual>> {
@@ -196,7 +199,7 @@ fn build_tray_menu(
         app,
         "toggle-sysproxy",
         "系统代理 (127.0.0.1:7890)",
-        true,
+        !state.strict_privacy,
         state.connected && state.sys_proxy,
         None::<&str>,
     )?;
@@ -204,7 +207,7 @@ fn build_tray_menu(
         app,
         "toggle-tun",
         "TUN 虚拟网卡 (LayTun)",
-        true,
+        !state.strict_privacy,
         state.connected && state.tun_mode,
         None::<&str>,
     )?;
@@ -214,15 +217,15 @@ fn build_tray_menu(
         app,
         "mode-rule",
         "分流: 规则模式 (Rule)",
-        true,
+        !state.strict_privacy,
         state.routing_mode == "rule",
         None::<&str>,
     )?;
     let mode_global = CheckMenuItem::with_id(
         app,
         "mode-global",
-        "分流: 全局代理 (Global)",
-        true,
+        if state.strict_privacy { "分流: 严格隐私模式" } else { "分流: 全局代理 (Global)" },
+        !state.strict_privacy,
         state.routing_mode == "global",
         None::<&str>,
     )?;
@@ -230,7 +233,7 @@ fn build_tray_menu(
         app,
         "mode-direct",
         "分流: 全局直连 (Direct)",
-        !state.exit_lock,
+        !state.exit_lock && !state.strict_privacy,
         state.routing_mode == "direct",
         None::<&str>,
     )?;
@@ -350,7 +353,8 @@ fn handle_tray_action(app: &AppHandle, action: &str) {
         "mode-rule" | "mode-global" | "mode-direct" => {
             let mode = action.strip_prefix("mode-").unwrap_or("rule").to_string();
             let core = app.state::<CoreManager>();
-            if mode == "direct" && core.get_snapshot().exit_lock {
+            let snap = core.get_snapshot();
+            if snap.strict_privacy || (mode == "direct" && snap.exit_lock) {
                 return;
             }
             let app = app.clone();
@@ -526,6 +530,7 @@ pub fn sync_tray_visuals(app: &AppHandle, payload: &TraySyncPayload) -> Result<(
         payload.active_node.clone(),
         payload.exit_lock,
         payload.leak_guard_armed,
+        payload.strict_privacy,
     );
 
     let (need_icon, need_tooltip, need_menu) = if let Ok(mut guard) = tray_visual_cache().lock() {

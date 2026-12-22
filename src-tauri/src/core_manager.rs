@@ -87,6 +87,8 @@ pub struct CoreApplyRequest {
     /// 锁定出口。缺省关闭。
     #[serde(default)]
     pub exit_lock: bool,
+    #[serde(default)]
+    pub strict_privacy: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -166,6 +168,7 @@ struct CommittedSession {
     selected_outbound_tag: Option<String>,
     leak_guard: bool,
     exit_lock: bool,
+    strict_privacy: bool,
     endpoints: ProbeEndpoints,
 }
 
@@ -1501,6 +1504,7 @@ pub fn headless_reconnect_request(config_json: String, snap: &TraySyncPayload) -
         allow_rollback: false,
         leak_guard: snap.leak_guard,
         exit_lock: snap.exit_lock,
+        strict_privacy: snap.strict_privacy,
     }
 }
 
@@ -1711,6 +1715,9 @@ impl CoreManager {
     ) -> Result<(bool, bool), String> {
         let (running, tun, config) = {
             let guard = self.session.lock().map_err(|err| err.to_string())?;
+            if !enabled && guard.active.is_some() && guard.snapshot.strict_privacy {
+                return Err("请先关闭严格隐私模式".to_string());
+            }
             (
                 guard.active.is_some(),
                 guard.active.is_some() && guard.snapshot.tun_mode,
@@ -1891,6 +1898,14 @@ impl CoreManager {
             };
             let actual_running = guard.active.is_some();
             payload.connected = actual_running;
+            if actual_running && guard.last_committed.as_ref().is_some_and(|s| s.strict_privacy) {
+                payload.strict_privacy = true;
+                payload.tun_mode = true;
+                payload.sys_proxy = false;
+                payload.routing_mode = "global".to_string();
+                payload.leak_guard = true;
+                payload.exit_lock = true;
+            }
             // 托盘载荷只更新偏好，不能把前端传来的武装位写成事实。
             payload.leak_guard_armed = guard.leak_guard_armed;
             if payload.terminal_shell.is_none() {
@@ -2333,6 +2348,15 @@ impl CoreManager {
         req: CoreApplyRequest,
         extra_stdio: Option<StdioCallback>,
     ) -> CoreApplyResult {
+        if req.strict_privacy
+            && (!req.tun_mode || req.sys_proxy || !req.leak_guard || !req.exit_lock
+                || req.routing_mode != "global")
+        {
+            return CoreApplyResult::precheck_failed(
+                "严格隐私模式需要 TUN、全局代理、断网保护和锁定出口".to_string(),
+                self.is_running(),
+            );
+        }
         if let Err(e) = fs::create_dir_all(runtime_dir) {
             return CoreApplyResult::precheck_failed(
                 format!("创建运行时目录失败: {}", e),
@@ -2612,6 +2636,7 @@ impl CoreManager {
             selected_outbound_tag: target_outbound.or_else(|| req.selected_outbound_tag.clone()),
             leak_guard: req.leak_guard,
             exit_lock: req.exit_lock,
+            strict_privacy: req.strict_privacy,
             endpoints,
         };
 
@@ -2731,6 +2756,7 @@ impl CoreManager {
             terminal_shell: prev_shell,
             leak_guard: committed.leak_guard,
             exit_lock: committed.exit_lock,
+            strict_privacy: committed.strict_privacy,
             leak_guard_armed: armed_now,
         };
         session.snapshot = snapshot.clone();
@@ -2950,6 +2976,7 @@ impl CoreManager {
                 selected_outbound_tag: guard.snapshot.selected_outbound_tag.clone(),
                 leak_guard: guard.snapshot.leak_guard,
                 exit_lock: guard.snapshot.exit_lock,
+                strict_privacy: guard.snapshot.strict_privacy,
                 endpoints,
             });
         }
@@ -3569,6 +3596,7 @@ mod tests {
             allow_rollback,
             leak_guard: false,
             exit_lock: false,
+            strict_privacy: false,
         }
     }
 
@@ -4400,6 +4428,7 @@ mod tests {
                 allow_rollback: false,
                 leak_guard: false,
                 exit_lock: false,
+                strict_privacy: false,
             },
             None,
         ));
@@ -4443,6 +4472,7 @@ mod tests {
                 allow_rollback: true,
                 leak_guard: false,
                 exit_lock: false,
+                strict_privacy: false,
             },
             None,
         ));
@@ -4472,6 +4502,40 @@ mod tests {
 
     fn apply(mgr: &CoreManager, dir: &Path, drv: &Arc<FakeDriver>, req: CoreApplyRequest) -> CoreApplyResult {
         tauri::async_runtime::block_on(mgr.apply_config_with_driver(dir, drv.clone(), req, None))
+    }
+
+    #[test]
+    fn strict_privacy_rejects_downgrades_before_replacing_the_running_core() {
+        let dir = temp_runtime_dir("strict-precheck");
+        let mgr = CoreManager::with_timeouts(Duration::from_millis(200), Duration::from_millis(10));
+        let drv = Arc::new(FakeDriver::new(false, ""));
+        let mut req = guard_req("strict", true, true, false);
+        let mut config: serde_json::Value = serde_json::from_str(&req.config_json).unwrap();
+        config["outbounds"] = serde_json::json!([
+            {"type": "selector", "tag": "proxy", "outbounds": ["node-a"], "default": "node-a"},
+            {"type": "http", "tag": "node-a", "server": "127.0.0.1", "server_port": 18080}
+        ]);
+        req.config_json = config.to_string();
+        req.strict_privacy = true;
+        req.exit_lock = true;
+        req.routing_mode = "global".to_string();
+        assert_eq!(apply(&mgr, &dir, &drv, req.clone()).status, "applied");
+        for invalid in [
+            CoreApplyRequest { leak_guard: false, ..req.clone() },
+            CoreApplyRequest { tun_mode: false, ..req.clone() },
+            CoreApplyRequest { sys_proxy: true, ..req.clone() },
+            CoreApplyRequest { exit_lock: false, ..req.clone() },
+            CoreApplyRequest { routing_mode: "direct".to_string(), ..req },
+        ] {
+            let result = apply(&mgr, &dir, &drv, invalid);
+            assert_eq!(result.failure_stage.as_deref(), Some("precheck"));
+            assert!(result.running_after);
+        }
+        let driver: Arc<dyn CoreDriver> = drv.clone();
+        assert!(mgr.set_leak_guard_enabled(&driver, false).is_err());
+        assert!(mgr.leak_guard_armed());
+        assert!(!drv.guard_log().iter().any(|step| step == "terminate" || step == "disarm"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -4676,15 +4740,17 @@ mod tests {
             connected: false,
             sys_proxy: false,
             tun_mode: true,
-            routing_mode: "rule".to_string(),
+            routing_mode: "global".to_string(),
             active_node: Some("node".to_string()),
             selected_outbound_tag: Some("node-a".to_string()),
             terminal_shell: None,
             leak_guard: true,
             exit_lock: true,
+            strict_privacy: true,
             leak_guard_armed: true,
         };
         let req = headless_reconnect_request("{}".to_string(), &snap);
+        assert!(req.strict_privacy);
         assert!(req.leak_guard);
         assert!(req.exit_lock);
         assert!(req.tun_mode);

@@ -153,6 +153,7 @@ export async function syncTrayState(payload: {
   terminalShell?: "powershell" | "cmd";
   leakGuard?: boolean;
   exitLock?: boolean;
+  strictPrivacy?: boolean;
 }): Promise<void> {
   if (!isTauriRuntime()) return;
   try {

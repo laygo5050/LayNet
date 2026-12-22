@@ -18,7 +18,7 @@ import type {
 } from "./dualStackClock";
 import type { NetworkQualitySummary } from "./networkQuality";
 
-export const APP_VERSION = "0.1.1";
+export const APP_VERSION = "0.1.3";
 
 const SAFE_REASON_CODE_RE = /^[a-z][a-z0-9_]{1,47}$/;
 

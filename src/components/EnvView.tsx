@@ -118,6 +118,7 @@ export function EnvView() {
   const leakGuardArmed = useAppStore((s) => s.leakGuardArmed);
   const leakGuardIntercepting = useAppStore((s) => s.leakGuardIntercepting);
   const exitLock = useAppStore((s) => s.exitLock);
+  const privacy = useAppStore((s) => s.privacy);
   const autostartEnabled = useAppStore((s) => s.autostartEnabled);
   const autostartScheduledTask = useAppStore((s) => s.autostartScheduledTask);
   const portableBuild = useAppStore((s) => s.portableBuild);
@@ -232,6 +233,7 @@ export function EnvView() {
         connected,
         effectivePolicy,
         draftPolicy: {
+          privacy,
           routingMode,
           tunMode,
           sysProxy,
@@ -248,6 +250,7 @@ export function EnvView() {
     [
       connected,
       effectivePolicy,
+      privacy,
       routingMode,
       tunMode,
       sysProxy,

@@ -13,6 +13,7 @@ import {
   Power,
   RotateCcw,
   ShieldAlert,
+  ShieldCheck,
   Terminal,
   X,
 } from "lucide-react";
@@ -35,6 +36,7 @@ import {
 } from "../store/useAppStore";
 import { useTelemetryStore } from "../store/useTelemetryStore";
 import type { RoutingMode } from "../types/proxy";
+import { PrivacyDialog } from "./PrivacyDialog";
 
 /**
  * 零中间对象分配的单遍三次贝塞尔平滑路径生成
@@ -282,6 +284,8 @@ export function DashboardView() {
   const aiSuiteProxyEnabled = visibleRules.aiSuiteProxyEnabled;
 
   const [showRulesModal, setShowRulesModal] = useState(false);
+  const [showPrivacy, setShowPrivacy] = useState(false);
+  const privacy = useAppStore((s) => s.privacy);
   const [pendingConflictReview, setPendingConflictReview] =
     useState<RoutingConflictAnalysisResult | null>(null);
   const [pendingRulesConfirmation, setPendingRulesConfirmation] =
@@ -619,16 +623,18 @@ export function DashboardView() {
         </div>
       )}
 
-      {/* 2. Liquid Glass 三档折射胶囊滑轨 */}
-      <div className="lg-track grid grid-cols-3 gap-1 rounded-full p-1">
+      {showPrivacy && <PrivacyDialog onClose={() => setShowPrivacy(false)} />}
+      <div className="lg-track grid grid-cols-4 gap-1 rounded-full p-1">
         {ROUTING_MODES.map((m) => {
-          const active = routingMode === m.id;
+          const active = !privacy.enabled && routingMode === m.id;
           return (
             <button
               key={m.id}
               type="button"
+              disabled={privacy.enabled}
+              title={privacy.enabled ? "请先关闭严格隐私模式" : undefined}
               onClick={() => void setRoutingMode(m.id, "window")}
-              className={`rounded-full py-1.5 text-xs font-semibold transition-all duration-150 cursor-pointer ${
+              className={`rounded-full py-1.5 text-xs font-semibold transition-all duration-150 cursor-pointer disabled:cursor-default disabled:opacity-50 ${
                 active
                   ? "lg-lens text-slate-900 dark:text-white"
                   : "text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
@@ -638,6 +644,10 @@ export function DashboardView() {
             </button>
           );
         })}
+        <button type="button" onClick={() => setShowPrivacy(true)} aria-pressed={privacy.enabled}
+          className={`flex cursor-pointer items-center justify-center gap-1 rounded-full py-1.5 text-xs font-semibold ${privacy.enabled ? "lg-pill-violet" : "text-slate-500 hover:text-violet-500 dark:text-slate-400"}`}>
+          <ShieldCheck className="h-3.5 w-3.5" />严格隐私
+        </button>
       </div>
 
       {/* 3. 对称双主控接管卡（消除原先三列拥挤感） */}
@@ -715,7 +725,7 @@ export function DashboardView() {
       <div className="grid grid-cols-12 gap-2.5">
         <button
           type="button"
-          onClick={() => setShowRulesModal(true)}
+          onClick={() => privacy.enabled ? setShowPrivacy(true) : setShowRulesModal(true)}
           className="lg-card-interactive col-span-7 flex items-center justify-between rounded-full px-3.5 py-2 cursor-pointer"
         >
           <div className="flex min-w-0 items-center gap-2.5">
@@ -723,9 +733,13 @@ export function DashboardView() {
               <ListFilter className="h-3.5 w-3.5" />
             </div>
             <span className="shrink-0 text-xs font-semibold text-slate-800 dark:text-slate-100">
-              分流规则
+              {privacy.enabled ? "直连例外" : "分流规则"}
             </span>
-            {totalCustomRules > 0 ? (
+            {privacy.enabled ? (
+              <span className="truncate text-[11px] text-slate-500 dark:text-slate-400">
+                {privacy.apps.length} 组应用 · {privacy.exceptions ? privacy.exceptions.split("\n").length : 0} 条自定义
+              </span>
+            ) : totalCustomRules > 0 ? (
               <div className="flex items-center gap-1.5 overflow-hidden">
                 {proxyRuleCount > 0 && (
                   <span className="shrink-0 rounded-full bg-[#3291ff]/12 px-2 py-0.5 font-mono text-[10px] font-semibold text-[#2484f6] dark:text-[#5ca8ff]">
@@ -746,10 +760,10 @@ export function DashboardView() {
           </div>
 
           <div className="flex shrink-0 items-center gap-1 text-[11px] font-medium text-slate-400">
-            {rulesDirty && (
+            {rulesDirty && !privacy.enabled && (
               <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
             )}
-            <span>{rulesDirty ? "待应用" : "编辑"}</span>
+            <span>{rulesDirty && !privacy.enabled ? "待应用" : "编辑"}</span>
             <ChevronRight className="h-3.5 w-3.5" />
           </div>
         </button>

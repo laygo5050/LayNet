@@ -182,6 +182,7 @@ export interface CoreApplyRequest {
   leakGuard?: boolean;
   /** 锁定出口。缺省视为关闭。 */
   exitLock?: boolean;
+  strictPrivacy?: boolean;
 }
 
 export interface CoreApplyResult {
@@ -258,6 +259,7 @@ export type SelectedOutboundKind = "auto" | "direct" | "node";
  * 运行中已确认配置的只读脱敏摘要（严禁包含 rawConfig、secret、节点服务器地址/凭证或原始规则文本）。
  */
 export interface EffectivePolicySummary {
+  strictPrivacy?: boolean;
   configVersion: number;
   capturedAt: number;
   routingMode: RoutingMode;

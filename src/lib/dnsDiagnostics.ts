@@ -6,8 +6,10 @@ import type {
   SelectedOutboundKind,
 } from "../types/proxy";
 import { buildSingBoxConfig, countCustomRules, parseCustomRuleLines } from "./configBuilder";
+import type { PrivacySettings } from "./strictPrivacy";
 
 export interface DraftPolicySnapshotInput {
+  privacy?: PrivacySettings;
   routingMode: RoutingMode;
   tunMode: boolean;
   sysProxy: boolean;
@@ -351,9 +353,10 @@ export function extractEffectivePolicySummary(
   const forceProxyCount = countCustomRules(
     parseCustomRuleLines(snapshot.forceProxyText),
   );
-  const forceDirectCount = countCustomRules(
-    parseCustomRuleLines(snapshot.forceDirectText),
-  );
+  const privacy = snapshot.privacy;
+  const hasForceDirectRules = privacy?.enabled
+    ? privacy.apps.length > 0 || !!privacy.exceptions.trim()
+    : countCustomRules(parseCustomRuleLines(snapshot.forceDirectText)) > 0;
 
   return {
     configVersion,
@@ -368,7 +371,8 @@ export function extractEffectivePolicySummary(
     aiSuiteProxyEnabled: snapshot.aiSuiteProxyEnabled,
     selectedOutboundKind: toSelectedOutboundKind(snapshot.selectedOutbound),
     hasForceProxyRules: forceProxyCount > 0,
-    hasForceDirectRules: forceDirectCount > 0,
+    hasForceDirectRules,
+    ...(privacy?.enabled ? { strictPrivacy: true } : {}),
   };
 }
 
@@ -483,9 +487,12 @@ export function describeDnsPolicy(input: {
     : null;
   const unknownPublicA = confirmedStrategy?.unknownPublicA ?? UNCONFIRMED_DNS_STRATEGY;
   const tunPublicAaaa = confirmedStrategy?.tunPublicAaaa ?? UNCONFIRMED_DNS_STRATEGY;
-  const privateDomainDns = confirmedStrategy?.privateDomainDns ?? UNCONFIRMED_DNS_STRATEGY;
-  const forceDirectDomainDns =
-    confirmedStrategy?.forceDirectDomainDns ?? UNCONFIRMED_DNS_STRATEGY;
+  const privateDomainDns = active.strictPrivacy && strategyConfirmed
+    ? "局域网后缀使用 dns-local，仅放行解析到私网的连接"
+    : confirmedStrategy?.privateDomainDns ?? UNCONFIRMED_DNS_STRATEGY;
+  const forceDirectDomainDns = active.strictPrivacy && strategyConfirmed
+    ? "公网 A 默认使用 FakeIP。开启 VMware NAT 直连时，南网 EasyConnect 入口由 dns-direct 返回真实 IPv4"
+    : confirmedStrategy?.forceDirectDomainDns ?? UNCONFIRMED_DNS_STRATEGY;
 
   let coverageScope: string;
   if (!input.connected) {
@@ -587,7 +594,11 @@ export function describeDnsPolicy(input: {
     fakeIpActive: active.fakeIpActive,
     coverageScope,
     summary,
-    branches,
+    branches: active.strictPrivacy ? [
+      { id: "privacy", title: "严格隐私", resolver: "FakeIP", condition: "公网 A 默认返回占位地址，其他公网查询经代理 DoH 或按规则拦截", scope: unknownPublicA },
+      { id: "exceptions", title: "直连例外", resolver: "dns-direct", condition: "命中直连例外后按需解析，Claude 优先代理", scope: forceDirectDomainDns },
+      { id: "private", title: "局域网后缀", resolver: "dns-local", condition: "仅放行私网地址", scope: privateDomainDns },
+    ] : branches,
     draftDiff,
     observabilityGapReason:
       "随包内核 (sing-box 1.15.0-alpha.17) 的 /dns/query 仅返回 Server=\"internal\"，且落入 dns.final 的远程解析不输出 route(dns-remote) 日志，故无法将单次未知域名查询与实际远端解析器可靠绑定。",

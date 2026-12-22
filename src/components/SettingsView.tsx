@@ -138,6 +138,7 @@ export function SettingsView() {
   const setLeakGuard = useAppStore((s) => s.setLeakGuard);
   const leakGuardIntercepting = useAppStore((s) => s.leakGuardIntercepting);
   const exitLock = useAppStore((s) => s.exitLock);
+  const strictPrivacy = useAppStore((s) => s.privacy.enabled);
   const setExitLock = useAppStore((s) => s.setExitLock);
   const brutalDownMbps = useAppStore((s) => s.brutalDownMbps);
   const brutalUpMbps = useAppStore((s) => s.brutalUpMbps);
@@ -266,15 +267,15 @@ export function SettingsView() {
       key: "dnsleak",
       label: "DNS 防泄露",
       checked: dnsLeakProtection,
-      disabled: connecting,
-      title: "未知域名仅经代理远程 DoH 解析，国内站点仍直连",
+      disabled: connecting || strictPrivacy,
+      title: strictPrivacy ? "严格隐私模式要求开启 DNS 防泄露" : "未知域名仅经代理远程 DoH 解析，国内站点仍直连",
       onToggle: () => void setDnsLeakProtection(!dnsLeakProtection),
     },
     {
       key: "fakeip",
       label: "FakeIP",
       checked: fakeIpEnabled,
-      disabled: connecting,
+      disabled: connecting || strictPrivacy,
       tag: !tunMode ? "TUN" : undefined,
       tagTone: "muted",
       title: "仅 TUN 模式生效：立刻返回占位地址，省去首次远程解析等待",
@@ -292,6 +293,7 @@ export function SettingsView() {
       key: "leakguard",
       label: "断网保护",
       checked: leakGuard,
+      disabled: connecting || strictPrivacy,
       tag: leakGuardIntercepting ? "拦截中" : !tunMode ? "TUN" : undefined,
       tagTone: leakGuardIntercepting ? "rose" : "muted",
       title: "仅 TUN 模式生效：内核断开时阻断非局域网直连防漏流，退出 LayNet 后恢复",
@@ -301,7 +303,7 @@ export function SettingsView() {
       key: "exitlock",
       label: "锁定出口",
       checked: exitLock,
-      disabled: connecting,
+      disabled: connecting || strictPrivacy,
       title: "锁定当前具体节点，禁止自动择优或切换至直连，直至手动解锁",
       onToggle: () => void setExitLock(!exitLock),
     },

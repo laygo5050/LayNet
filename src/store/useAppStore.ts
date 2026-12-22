@@ -17,6 +17,7 @@ import {
   switchClashOutbound,
 } from "../lib/clashApi";
 import { describeCoreFailure } from "../lib/coreConnectFailure";
+import { parsePrivacyExceptions, readPrivacySettings, type PrivacySettings } from "../lib/strictPrivacy";
 import {
   countAiSuiteActiveConnections,
   autostartAfterToggle,
@@ -157,7 +158,17 @@ export interface PersistedAppState {
   leakGuard: boolean;
   /** 锁定当前具体节点。默认关闭。 */
   exitLock: boolean;
+  privacy: PrivacySettings;
 }
+
+const STRICT_DEFAULTS = {
+  routingMode: "global",
+  exitLock: true,
+  leakGuard: true,
+  dnsLeakProtection: true,
+  fakeIpEnabled: true,
+} as const;
+const PRIVACY_LOCKED = "请先在首页关闭严格隐私模式";
 
 export interface RulesDraft {
   forceProxyText: string;
@@ -249,9 +260,11 @@ const PERSISTED_KEYS: (keyof PersistedAppState)[] = [
   "rulesDraft",
   "leakGuard",
   "exitLock",
+  "privacy",
 ];
 
 interface EffectiveRuntimeSnapshot {
+  privacy: PrivacySettings;
   nodes: ProxyNode[];
   subscriptions: SubscriptionItem[];
   selectedOutbound: string;
@@ -351,6 +364,7 @@ export interface AppStoreDependencies {
     terminalShell?: "powershell" | "cmd";
     leakGuard?: boolean;
     exitLock?: boolean;
+    strictPrivacy?: boolean;
   }) => Promise<void>;
   fetchSubscriptionText?: (
     url: string,
@@ -451,6 +465,7 @@ export interface AppState extends PersistedAppState {
 
   setLeakGuard: (enabled: boolean) => Promise<void>;
   setExitLock: (enabled: boolean) => Promise<void>;
+  savePrivacy: (settings: PrivacySettings) => Promise<boolean>;
   releaseLeakGuard: () => Promise<void>;
   requestWindowDisconnect: () => Promise<void>;
   confirmProtection: (choice?: "keep" | "release") => Promise<void>;
@@ -475,6 +490,7 @@ export interface AppState extends PersistedAppState {
   reloadCoreConfig: (
     silentToast?: boolean,
     allowRollback?: boolean,
+    privacyUpdate?: PrivacySettings,
   ) => Promise<ReloadOutcomeStatus>;
 
   toggleSysProxy: (source?: "window" | "tray" | "internal") => Promise<void>;
@@ -666,7 +682,8 @@ export function migratePersistedState(
     }),
   );
 
-  const exitLocked = raw.exitLock === true;
+  const privacy = readPrivacySettings(raw.privacy);
+  const exitLocked = raw.exitLock === true || privacy.enabled;
   if (exitLocked && oldSelected !== "auto" && oldSelected !== "direct") {
     nextSelected = oldSelected;
   } else if (
@@ -683,6 +700,7 @@ export function migratePersistedState(
     selectionMigrated: true,
     leakGuard: raw.leakGuard === true,
     exitLock: raw.exitLock === true,
+    privacy,
   };
 
   if (Array.isArray(raw.subscriptions)) {
@@ -710,6 +728,9 @@ export function migratePersistedState(
   }
   if (typeof raw.fakeIpEnabled === "boolean") {
     migrated.fakeIpEnabled = raw.fakeIpEnabled;
+  }
+  if (privacy.enabled) {
+    Object.assign(migrated, STRICT_DEFAULTS, { tunMode: true, sysProxy: false });
   }
   if (typeof raw.adBlockEnabled === "boolean") {
     migrated.adBlockEnabled = raw.adBlockEnabled;
@@ -887,6 +908,7 @@ export function extractPersistedAppState(state: AppState): PersistedAppState {
     rulesDraft: state.rulesDraft,
     leakGuard: state.leakGuard,
     exitLock: state.exitLock,
+    privacy: state.privacy,
   };
 }
 
@@ -937,6 +959,7 @@ function captureEffectiveSnapshot(state: AppState): EffectiveRuntimeSnapshot {
     brutalUpMbps: state.brutalUpMbps,
     hy2BbrProfile: state.hy2BbrProfile,
     exitLock: state.exitLock,
+    privacy: state.privacy,
   };
 }
 
@@ -1351,6 +1374,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
         terminalShell: s.terminalShell,
         leakGuard: s.leakGuard,
         exitLock: s.exitLock,
+        strictPrivacy: s.privacy.enabled,
       });
     };
 
@@ -1698,6 +1722,9 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
         set({ clashApiSecret });
       }
       setClashApiSecret(clashApiSecret);
+      if (state.privacy.enabled && (!state.leakGuard || state.sysProxy)) {
+        throw new Error("严格隐私模式需要启用断网保护并由 TUN 接管");
+      }
       const configObj = buildSingBoxConfig({
         nodes: normalizedNodes,
         selectedOutbound: validSelection,
@@ -1715,6 +1742,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
         clashApiSecret,
         clashApiAllowedOrigins: clashApiAllowedOrigins(),
         exitLock: state.exitLock,
+        privacy: state.privacy,
       });
       const displayMap = getNodeDisplayMap(normalizedNodes);
       const activeNodeDisplay =
@@ -2266,6 +2294,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
       deferredNotice: null,
       leakGuard: false,
       exitLock: false,
+      privacy: readPrivacySettings(),
       rulesDraft: null,
 
       activeTab: "dashboard",
@@ -2430,7 +2459,8 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
             ((ctx.silent || get().autoRestoreConnect) &&
               get().lastConnected &&
               get().nodes.length > 0));
-        const deferSubRefresh = get().leakGuard && willAutoConnect;
+        const deferSubRefresh = (get().leakGuard && willAutoConnect) ||
+          (get().privacy.enabled && !ctx.coreRunning);
         const coldFullRefresh =
           ctx.isColdStart &&
           get().autoRefreshSubs &&
@@ -2823,6 +2853,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
               allowRollback: false,
               leakGuard: current.leakGuard,
               exitLock: current.exitLock,
+              strictPrivacy: current.privacy.enabled,
             });
 
             if (myEpoch !== lifecycleEpoch) return;
@@ -2970,12 +3001,16 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
         }
       },
 
-      reloadCoreConfig: async (silentToast = false, allowRollback = true) => {
+      reloadCoreConfig: async (silentToast = false, allowRollback = true, privacyUpdate) => {
         const rulesOverride = reloadRulesOverride;
         reloadRulesOverride = undefined;
         if (!get().connected) return "failed";
+        // 严格模式及其例外只在内核确认提交后写入偏好。失败继续沿用原策略。
+        const privacyPatch = privacyUpdate
+          ? { ...(privacyUpdate.enabled ? STRICT_DEFAULTS : {}), privacy: privacyUpdate }
+          : {};
         const locked = exitLockApplyRefusal(
-          get(),
+          { ...get(), ...privacyPatch },
           (node) =>
             !hasValidProtocolConfig(node) ||
             shareUriRequiresUnsupportedCertPin(node.rawUri),
@@ -2990,7 +3025,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
           return "failed";
         }
 
-        const s = get();
+        const s = { ...get(), ...privacyPatch };
         const wasUnreachable = s.egressUnreachable;
         const myEpoch = ++lifecycleEpoch;
         invalidateEgressRound();
@@ -3017,6 +3052,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
             allowRollback,
             leakGuard: s.leakGuard,
             exitLock: s.exitLock,
+            strictPrivacy: s.privacy.enabled,
           });
 
           if (myEpoch !== lifecycleEpoch) {
@@ -3038,6 +3074,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
               },
             );
             set({
+              ...privacyPatch,
               nodes: normalizedNodes,
               selectedOutbound: validSelection,
               outboundUnconfirmed: false,
@@ -3117,6 +3154,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
       },
 
       toggleSysProxy: async (source = "internal") => {
+        if (get().privacy.enabled) return get().pushToast("info", PRIVACY_LOCKED);
         if (get().connecting) {
           get().pushToast("info", "正在应用配置，请稍后再试");
           return;
@@ -3194,6 +3232,8 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
       },
 
       toggleTunMode: async (source = "internal") => {
+        if (get().privacy.enabled) return get().pushToast("info", PRIVACY_LOCKED);
+        if (get().connecting) return;
         const next = !get().tunMode;
         if (!next && source === "window") {
           const prompted = await promptBeforeLowering("disable-tun");
@@ -3302,6 +3342,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
       },
 
       setRoutingMode: async (mode, source = "internal") => {
+        if (get().privacy.enabled) return get().pushToast("info", PRIVACY_LOCKED);
         if (get().connecting) {
           get().pushToast("info", "正在应用配置，请稍后再试");
           return;
@@ -4152,6 +4193,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
       },
 
       setFakeIpEnabled: async (val) => {
+        if (!val && get().privacy.enabled) return get().pushToast("info", PRIVACY_LOCKED);
         if (get().fakeIpEnabled === val) return;
         set({ fakeIpEnabled: val });
         if (get().connected && get().tunMode) {
@@ -4184,6 +4226,10 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
       },
 
       setDnsLeakProtection: async (val, silentToast = false) => {
+        if (!val && get().privacy.enabled) {
+          get().pushToast("info", PRIVACY_LOCKED);
+          return "failed";
+        }
         if (get().dnsLeakProtection === val) return "unchanged";
         set({ dnsLeakProtection: val });
         if (!get().connected) {
@@ -4246,7 +4292,54 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
       setAutoRestoreConnect: (val) => set({ autoRestoreConnect: val }),
       setAutoRefreshSubs: (val) => set({ autoRefreshSubs: val }),
 
+      savePrivacy: async (settings) => {
+        const cur = get();
+        if (cur.connecting || cur.switchingOutbound || cur.outboundUnconfirmed) {
+          cur.pushToast("info", "请等待配置和节点切换完成");
+          return false;
+        }
+        const parsed = parsePrivacyExceptions(settings.exceptions);
+        if (parsed.errors.length) {
+          cur.pushToast("error", parsed.errors[0]!);
+          return false;
+        }
+        const privacy = readPrivacySettings({ ...settings, exceptions: parsed.text });
+        if (!privacy.enabled && !cur.privacy.enabled) {
+          set({ privacy });
+          cur.pushToast("success", "已保存例外，开启严格隐私模式后生效");
+          return true;
+        }
+        if (privacy.enabled) {
+          const refusal = exitLockEnableRefusal(cur);
+          if (refusal || !cur.tunMode || cur.sysProxy) {
+            cur.pushToast("error", refusal || "请先开启 TUN 模式");
+            return false;
+          }
+        }
+        clearPendingOutboundSwitch();
+        if (!cur.connected) {
+          // 禁止无窗口托盘在离线改动后复用上一次的直连例外。
+          try {
+            await resolveDeps.settleCachedCoreConfig(false);
+          } catch {
+            cur.pushToast("error", "无法停用旧的托盘配置，未保存更改");
+            return false;
+          }
+          if (get().connected || get().connecting || get().selectedOutbound !== cur.selectedOutbound ||
+              get().tunMode !== cur.tunMode || get().privacy !== cur.privacy) return false;
+          set({ ...(privacy.enabled ? STRICT_DEFAULTS : {}), privacy });
+          syncTray();
+          cur.pushToast("success", "隐私设置已保存，下次连接生效");
+          return true;
+        }
+        if ((await cur.reloadCoreConfig(true, true, privacy)) !== "applied") return false;
+        cur.pushToast("success", privacy.enabled ? "严格隐私模式和直连例外已生效" : "已恢复普通分流策略");
+        return true;
+      },
+
       setLeakGuard: async (enabled) => {
+        if (get().connecting) return;
+        if (!enabled && get().privacy.enabled) return get().pushToast("info", PRIVACY_LOCKED);
         const prev = get().leakGuard;
         set({ leakGuard: enabled });
         try {
@@ -4272,6 +4365,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
       },
 
       setExitLock: async (enabled) => {
+        if (!enabled && get().privacy.enabled) return get().pushToast("info", PRIVACY_LOCKED);
         if (get().exitLock === enabled) return;
         if (get().connecting) {
           get().pushToast("info", "正在应用配置，请稍后再试");

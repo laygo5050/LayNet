@@ -5,6 +5,10 @@ import type {
   RoutingMode,
 } from "../types/proxy";
 import { ensureUniqueTags, omitUnsupportedCertPinNodes } from "./uriParser";
+import {
+  CLAUDE_ASSET_HOSTS, CLAUDE_DOMAINS, CLAUDE_INGRESS, CLAUDE_PROCESSES, EASYCONNECT_HOST, PROTECTED_DOMAINS,
+  parsePrivacyExceptions, privacyAppPatterns, type PrivacySettings,
+} from "./strictPrivacy";
 
 export interface ParsedCustomRuleGroup {
   domains: string[];
@@ -46,11 +50,7 @@ export const PRIVATE_LOCAL_SUFFIXES = [
  */
 export const AI_SUITE_STRICT_PROXY_PROCESSES = [
   // Claude / Anthropic / Claude Code
-  "Claude.exe",
-  "claude-code.exe",
-  "cowork-svc.exe",
-  "claude-ssh-broker.exe",
-  "claude-ssh-proxy.exe",
+  ...CLAUDE_PROCESSES,
   // ChatGPT / OpenAI Desktop & Computer Use
   "ChatGPT.exe",
   "openai.exe",
@@ -153,14 +153,7 @@ export const AI_SUITE_FORCE_PROXY_DOMAINS = [
   "intercom.io",
   "intercomcdn.com",
   // Claude / Anthropic / Claude Code
-  "claude.ai",
-  "claude.com",
-  "claude.gg",
-  "anthropic.com",
-  "anthropic.ai",
-  "claudeusercontent.com",
-  "clau.de",
-  "claudemcpclient.com",
+  ...CLAUDE_DOMAINS,
   // Microsoft Copilot（防止被 geosite-cn 中的 bing.com @cn 误判直连锁区）
   "copilot.microsoft.com",
   "sydney.bing.com",
@@ -255,6 +248,7 @@ export interface BuildSingBoxConfigInput {
   clashApiAllowedOrigins?: string[];
   /** 锁定出口开关：true 且当前选中具体节点时，移除 auto/direct 候选并关闭直连模式规则。 */
   exitLock?: boolean;
+  privacy?: PrivacySettings;
 }
 
 function isValidIpv4(ip: string): boolean {
@@ -1148,9 +1142,76 @@ function isRoutableAutoCandidate(server: string): boolean {
   return true;
 }
 
-/**
- * 严格遵循 sing-box v1.15+ 规范合成完整极速版 `running-config.json`
- */
+/** 独立生成严格模式的规则，不继承普通模式的直连、地区、BT 或 clash_mode 分支。 */
+function buildPrivacyRules(
+  privacy: PrivacySettings,
+  forceProxy: ParsedCustomRuleGroup,
+  adBlockRule: Record<string, unknown> | null,
+) {
+  const list = parsePrivacyExceptions(privacy.exceptions);
+  if (list.errors.length) throw new Error(list.errors[0]);
+  const apps = [...privacyAppPatterns(privacy), ...buildProcessPathRegexes(list.processes)];
+  const protectedProcesses = buildProcessPathRegexes([...CLAUDE_PROCESSES, ...forceProxy.processNames]);
+  const protectedHosts = {
+    ...buildDomainMatcherFields(forceProxy),
+    domain: [...new Set([...CLAUDE_ASSET_HOSTS, ...forceProxy.domains])],
+    domain_suffix: [...PROTECTED_DOMAINS, ...forceProxy.domainSuffixes],
+    domain_regex: [String.raw`(?i)^aws-external-anthropic\.[a-z0-9-]+\.api\.aws\.?$`],
+  };
+  const protectedIPs = { ip_cidr: [...CLAUDE_INGRESS, ...forceProxy.ipCidrs] };
+  const protectedMatchers = [protectedHosts, { process_path_regex: protectedProcesses }];
+  const exceptions: Record<string, unknown>[] = [];
+  if (apps.length) exceptions.push({ process_path_regex: apps });
+  if (list.domains.length) exceptions.push({ domain: list.domains });
+  if (list.suffixes.length) exceptions.push({ domain_suffix: list.suffixes });
+  if (list.cidrs.length) exceptions.push({ ip_cidr: list.cidrs });
+
+  // 公网 A 默认分配 FakeIP。Windows DNS 客户端可能代查，不能根据它的进程
+  // 决定真实解析出口。保留域名到连接阶段，只有命中例外才交给国内 DNS。
+  const dns: Record<string, unknown>[] = [
+    { domain_suffix: PRIVATE_LOCAL_SUFFIXES, server: "dns-local" },
+    { query_type: ["AAAA"], action: "predefined", rcode: "NOERROR" },
+  ];
+  for (const matcher of protectedMatchers) {
+    dns.push({ ...matcher, query_type: ["A"], server: "dns-fakeip" });
+    dns.push({ ...matcher, server: "dns-remote" });
+  }
+  if (adBlockRule) dns.push(adBlockRule);
+  // NAT 的 DNS 请求可能由宿主代发。只改变 A 记录，不把该主机或其 IP 加入直连路由。
+  if (privacy.apps.includes("vmware")) {
+    dns.push({ domain: [EASYCONNECT_HOST], query_type: ["A"], server: "dns-direct" });
+  }
+  dns.push({ query_type: ["A"], server: "dns-fakeip" });
+
+  const route: Record<string, unknown>[] = [
+    { action: "sniff", timeout: "300ms" },
+    { protocol: "dns", action: "hijack-dns" },
+    { ip_cidr: ["127.0.0.0/8", "::1/128"], outbound: "direct" },
+    { ...protectedIPs, outbound: "proxy" },
+    { ip_is_private: true, outbound: "direct" },
+    { domain_suffix: PRIVATE_LOCAL_SUFFIXES, action: "resolve", server: "dns-local" },
+    { ip_is_private: true, outbound: "direct" },
+    { domain_suffix: PRIVATE_LOCAL_SUFFIXES, action: "reject" },
+  ];
+  for (const matcher of protectedMatchers) {
+    route.push({ ...matcher, protocol: "quic", port: 443, action: "reject" });
+    route.push({ ...matcher, outbound: "proxy" });
+  }
+  if (adBlockRule) route.push(adBlockRule);
+  if (exceptions.length) {
+    const allow = { type: "logical", mode: "or", rules: exceptions };
+    route.push(
+      { ...allow, action: "resolve", server: "dns-direct", strategy: "ipv4_only" },
+      // 即便例外域名解析到了 Anthropic 的入口段也不直连。
+      { ...protectedIPs, outbound: "proxy" },
+      { ...allow, outbound: "direct" },
+    );
+  }
+  route.push({ protocol: "quic", port: 443, action: "reject" });
+  return { dns, route };
+}
+
+/** 严格遵循 sing-box v1.15+ 规范合成完整极速版 `running-config.json` */
 export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<string, unknown> {
   const mixedPort = input.mixedPort ?? 7890;
   const clashApiPort = input.clashApiPort ?? 9090;
@@ -1180,6 +1241,10 @@ export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<strin
     resolvedTag !== "auto" &&
     resolvedTag !== "direct" &&
     nodeTags.includes(resolvedTag);
+  const privacy = input.privacy?.enabled ? input.privacy : null;
+  if (privacy && (!input.tunMode || !exitLockConcrete || input.routingMode === "direct")) {
+    throw new Error("严格隐私模式需要 TUN 和锁定的代理节点");
+  }
   const selectorCandidates = exitLockConcrete
     ? [resolvedTag]
     : nodeTags.length > 0
@@ -1274,7 +1339,7 @@ export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<strin
   }
   const aiSuiteProxyEnabled = input.aiSuiteProxyEnabled ?? true;
   const dnsLeakProtection = input.dnsLeakProtection ?? true;
-  const fakeIp = Boolean(input.tunMode && input.fakeIpEnabled);
+  const fakeIp = Boolean(input.tunMode && (privacy || input.fakeIpEnabled));
   const adBlockEnabled = input.adBlockEnabled ?? true;
 
   const createAdBlockRejectRule = (): Record<string, unknown> => ({
@@ -1291,6 +1356,9 @@ export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<strin
   });
 
   const forceDirectDomainMatcher = buildDomainMatcherFields(forceDirect);
+  const privacyRules = privacy
+    ? buildPrivacyRules(privacy, forceProxy, adBlockEnabled ? createAdBlockRejectRule() : null)
+    : null;
   const forceProxyDomainMatcher = buildDomainMatcherFields(forceProxy);
   const forceDirectProcessRegexes = buildProcessPathRegexes(forceDirect.processNames);
   const forceProxyProcessRegexes = buildProcessPathRegexes(forceProxy.processNames);
@@ -1690,7 +1758,7 @@ export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<strin
             ]
           : []),
       ],
-      rules: dnsRules,
+      rules: privacyRules?.dns ?? dnsRules,
       final: "dns-remote",
       strategy: input.tunMode ? "ipv4_only" : "prefer_ipv4",
       optimistic: true,
@@ -1700,7 +1768,7 @@ export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<strin
     route: {
       auto_detect_interface: true,
       default_domain_resolver: "dns-direct",
-      rules: routeRules,
+      rules: privacyRules?.route ?? routeRules,
       rule_set: [
         {
           type: "remote",
@@ -1755,7 +1823,7 @@ export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<strin
       },
       clash_api: {
         external_controller: `127.0.0.1:${clashApiPort}`,
-        default_mode: exitLockConcrete && input.routingMode === "direct" ? "rule" : input.routingMode,
+        default_mode: privacy ? "global" : exitLockConcrete && input.routingMode === "direct" ? "rule" : input.routingMode,
         ...(input.clashApiSecret ? { secret: input.clashApiSecret } : {}),
         access_control_allow_origin:
           input.clashApiAllowedOrigins && input.clashApiAllowedOrigins.length > 0
