@@ -512,6 +512,64 @@ test("display language is scored like the preferred language and stays unknown w
   assert.equal(unknown.autoTimezoneWarning, false);
 });
 
+test("A1: empty or blank preferred language list yields languageMatch=null and skips language fix in both modes", () => {
+  const usGeo = {
+    ip: "198.51.100.10",
+    countryCode: "US",
+    countryName: "United States",
+    ianaTimezone: "America/Los_Angeles",
+    provider: "ipwho.is",
+  };
+  const baseLocal = {
+    windowsTimezone: "Pacific Standard Time",
+    geoId: 244,
+    geoCountryCode: "US",
+    localeName: "en-US",
+    detectedBrowser: "Chrome",
+  };
+
+  for (const languages of [[], ["", "   "]]) {
+    const rep = evaluateEnvConsistency(usGeo, { ...baseLocal, languages });
+    assert.equal(rep.languageMatch, null);
+    assert.equal(rep.localPrimaryLanguage, "未设置");
+    assert.equal(getApplicableManualFixes(rep, "fix-lang").needLang, false);
+    assert.equal(getApplicableManualFixes(rep, "fix-lang").hasAny, false);
+    assert.equal(getApplicableManualFixes(rep, "fix-all").needLang, false);
+    assert.equal(getApplicableManualFixes(rep, "fix-all").hasAny, false);
+  }
+
+  // Empty languages alongside mismatched timezone: fix-all still fixes timezone, skips language
+  const partialMismatch = evaluateEnvConsistency(usGeo, {
+    ...baseLocal,
+    windowsTimezone: "China Standard Time",
+    languages: [],
+  });
+  assert.equal(partialMismatch.languageMatch, null);
+  assert.equal(partialMismatch.timezoneMatch, false);
+  const fixes = getApplicableManualFixes(partialMismatch, "fix-all");
+  assert.equal(fixes.needTz, true);
+  assert.equal(fixes.needLang, false);
+  assert.equal(fixes.hasAny, true);
+
+  // Order preservation: en-US first, zh-Hans-CN second -> matched; reversed -> mismatched
+  const enFirst = evaluateEnvConsistency(usGeo, {
+    ...baseLocal,
+    languages: ["en-US", "zh-Hans-CN"],
+  });
+  assert.equal(enFirst.languageMatch, true);
+  assert.deepEqual(enFirst.localEnv.languages, ["en-US", "zh-Hans-CN"]);
+  assert.equal(getApplicableManualFixes(enFirst, "fix-lang").needLang, false);
+
+  const zhFirst = evaluateEnvConsistency(usGeo, {
+    ...baseLocal,
+    languages: ["zh-Hans-CN", "en-US"],
+  });
+  assert.equal(zhFirst.languageMatch, false);
+  assert.deepEqual(zhFirst.localEnv.languages, ["zh-Hans-CN", "en-US"]);
+  assert.equal(getApplicableManualFixes(zhFirst, "fix-lang").needLang, true);
+  assert.equal(getApplicableManualFixes(zhFirst, "fix-all").needLang, true);
+});
+
 test("exit country cross-check reports consistent, conflicting, and insufficient sources", async () => {
   const bodyFor = (url: string, country: string) => {
     if (url.includes("ipapi")) {

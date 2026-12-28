@@ -365,7 +365,8 @@ export function getApplicableManualFixes(
   const needLocale =
     (mode === "fix-all" || mode === "fix-locale") && !report.localeMatch;
   const needLang =
-    (mode === "fix-all" || mode === "fix-lang") && !report.languageMatch;
+    (mode === "fix-all" || mode === "fix-lang") &&
+    report.languageMatch === false;
   // 只有确认偏差超出 ±30s（mismatched）时才允许校时；unverified (clockMatch === null) 绝不触发校时
   const needClock =
     (mode === "fix-all" || mode === "fix-clock") &&
@@ -532,14 +533,17 @@ export function evaluateEnvConsistency(
     localLocaleNormalized.toLowerCase() ===
       recommendedLocaleNormalized.toLowerCase();
 
-  const localPrimaryRaw = localEnv.languages[0] ?? "";
-  const localPrimaryNormalized = normalizeLanguageTag(localPrimaryRaw);
+  const localPrimaryRaw = localEnv.languages[0]?.trim() ?? "";
+  const localPrimaryNormalized = localPrimaryRaw
+    ? normalizeLanguageTag(localPrimaryRaw)
+    : "";
   const acceptedNormalized = envProfile.accepted.map(normalizeLanguageTag);
-  const languageMatch =
-    localPrimaryNormalized !== "" &&
-    acceptedNormalized.some(
-      (acc) => acc.toLowerCase() === localPrimaryNormalized.toLowerCase(),
-    );
+  const languageMatch: boolean | null =
+    localPrimaryNormalized === ""
+      ? null
+      : acceptedNormalized.some(
+          (acc) => acc.toLowerCase() === localPrimaryNormalized.toLowerCase(),
+        );
 
   const displayLanguageRaw = localEnv.displayLanguages?.[0]?.trim() ?? "";
   const displayLanguageNormalized = displayLanguageRaw

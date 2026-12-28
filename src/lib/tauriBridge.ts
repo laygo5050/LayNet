@@ -12,6 +12,10 @@ import type {
   RoutingMode,
   SystemEnvInfo,
 } from "../types/proxy";
+import type {
+  DiagnosticGroupEnvelope,
+  DiagnosticGroupId,
+} from "./systemDiagnostics";
 
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -314,6 +318,23 @@ export async function getSystemEnvInfo(): Promise<SystemEnvInfo> {
     };
   }
   return invoke<SystemEnvInfo>("get_system_env_info");
+}
+
+export async function runSystemDiagnosticsGroup(
+  group: DiagnosticGroupId,
+): Promise<DiagnosticGroupEnvelope> {
+  if (!isTauriRuntime()) {
+    return {
+      group,
+      sampledAt: Date.now(),
+      readStatus: "unsupported",
+      reasonCode: "unsupported_platform",
+      summary: null,
+    };
+  }
+  return invoke<DiagnosticGroupEnvelope>("run_system_diagnostics_group", {
+    group,
+  });
 }
 
 export async function setSystemTimezone(tzId: string): Promise<void> {

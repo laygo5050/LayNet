@@ -304,7 +304,8 @@ export interface EnvCheckReport {
   recommendedLanguageLabel: string;
   acceptedLanguages: string[];
   localPrimaryLanguage: string;
-  languageMatch: boolean;
+  /** null 表示语言列表为空或首项无效，不把它算成不匹配，也不触发修改语言建议。 */
+  languageMatch: boolean | null;
   /** null 表示显示语言未知，不把它算成不匹配。 */
   displayLanguageMatch: boolean | null;
   displayLanguage?: string;

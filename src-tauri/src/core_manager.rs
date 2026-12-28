@@ -1828,6 +1828,17 @@ impl CoreManager {
             .unwrap_or(false)
     }
 
+    /// 仅短暂读取当前受管内核 PID（供只读端口诊断使用），不在锁内执行任何系统调用。
+    pub fn active_managed_core_identity(&self) -> (bool, Option<u32>) {
+        self.session
+            .lock()
+            .map(|guard| match guard.active.as_ref() {
+                Some(entry) => (true, entry.pid),
+                None => (false, None),
+            })
+            .unwrap_or((false, None))
+    }
+
     pub fn is_busy(&self) -> bool {
         self.session
             .lock()

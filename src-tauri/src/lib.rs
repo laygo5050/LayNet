@@ -3,6 +3,7 @@ mod env_fix;
 mod leak_guard;
 mod privilege;
 mod proxy;
+mod system_diagnostics;
 mod tray;
 
 use std::fs;
@@ -544,6 +545,19 @@ async fn get_system_env_info() -> Result<env_fix::SystemEnvInfo, String> {
 }
 
 #[tauri::command]
+async fn run_system_diagnostics_group(
+    core: tauri::State<'_, CoreManager>,
+    group: system_diagnostics::DiagnosticGroup,
+) -> Result<system_diagnostics::DiagnosticGroupEnvelope, String> {
+    let identity = core.active_managed_core_identity();
+    tauri::async_runtime::spawn_blocking(move || {
+        system_diagnostics::run_diagnostic_group(group, identity)
+    })
+    .await
+    .map_err(|_| "本机诊断任务执行异常".to_string())
+}
+
+#[tauri::command]
 async fn set_system_timezone(tz_id: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || env_fix::set_windows_timezone(&tz_id))
         .await
@@ -680,6 +694,7 @@ pub fn run() {
             fetch_proxy_text,
             fetch_proxy_probe,
             get_system_env_info,
+            run_system_diagnostics_group,
             set_system_timezone,
             set_system_languages,
             set_system_geo_id,

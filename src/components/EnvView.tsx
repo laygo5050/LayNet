@@ -29,6 +29,8 @@ import {
 } from "react";
 import { resolveSelectedOutboundTag } from "../lib/configBuilder";
 import { buildSanitizedDiagnosticReport } from "../lib/diagnosticReport";
+import { SystemDiagnosticsPanel } from "./SystemDiagnosticsPanel";
+import type { DiagnosticCompareContext } from "../lib/systemDiagnostics";
 import { describeDnsPolicy } from "../lib/dnsDiagnostics";
 import {
   probeClockCrossCheck,
@@ -182,6 +184,8 @@ export function EnvView() {
   );
 
   const coordinatorRef = useRef(createEnvProbeCoordinator());
+  const diagContextCoordRef = useRef(createEnvProbeCoordinator());
+  const [diagInvalidationToken, setDiagInvalidationToken] = useState(0);
   const mountedRef = useRef(true);
 
   const [checking, setChecking] = useState(false);
@@ -289,6 +293,31 @@ export function EnvView() {
     dnsEvidenceStatus,
     dnsEvidenceReason,
   ]);
+
+  const diagnosticsCompareContext = useMemo<DiagnosticCompareContext>(
+    () => ({
+      connected,
+      effectiveConfigConfirmed:
+        connected && effectivePolicy !== null && !outboundUnconfirmed,
+      outboundUnconfirmed,
+      effectiveSysProxy: effectivePolicy ? effectivePolicy.sysProxy : null,
+      effectiveTunMode: effectivePolicy ? effectivePolicy.tunMode : null,
+      httpDateClock: clockCrossResult
+        ? {
+            status: clockCrossResult.status,
+            offsetSec: clockCrossResult.offsetSec,
+            reason: clockCrossResult.reason,
+          }
+        : report
+          ? {
+              status: report.clockStatus,
+              offsetSec: report.clockOffsetSec,
+              reason: report.clockReason,
+            }
+          : null,
+    }),
+    [connected, effectivePolicy, outboundUnconfirmed, clockCrossResult, report],
+  );
 
   const timezoneChoices = useMemo(() => {
     if (!proxyGeo) return [];
@@ -682,8 +711,10 @@ export function EnvView() {
       }
 
       if (systemMutated) ensureBackup(baseline);
+      setDiagInvalidationToken((v) => v + 1);
 
       const updatedLocal = await getSystemEnvInfo();
+      setDiagInvalidationToken((v) => v + 1);
       if (mountedRef.current) {
         setLocalEnv(updatedLocal);
         setLocalEnvSampledAt(Date.now());
@@ -783,6 +814,7 @@ export function EnvView() {
       }
 
       const updatedLocal = await getSystemEnvInfo();
+      setDiagInvalidationToken((v) => v + 1);
       if (mountedRef.current) {
         setLocalEnv(updatedLocal);
         setLocalEnvSampledAt(Date.now());
@@ -1123,13 +1155,34 @@ export function EnvView() {
                 icon={<Languages className="h-3.5 w-3.5 text-violet-500" />}
                 title="首选语言"
                 matched={report?.languageMatch}
-                current={localEnv?.languages[0] ?? "读取中..."}
+                current={
+                  localEnv
+                    ? (localEnv.languages[0]?.trim() || "未设置")
+                    : "读取中..."
+                }
                 target={
                   report
                     ? `${report.recommendedLanguage} (${report.recommendedLanguageLabel})`
                     : "—"
                 }
-                canFix={Boolean(report && !report.languageMatch)}
+                extraRows={
+                  localEnv
+                    ? [
+                        {
+                          label: "语言顺序",
+                          value:
+                            localEnv.languages.length > 0
+                              ? localEnv.languages.join(" → ")
+                              : "空列表（未设置）",
+                        },
+                        {
+                          label: "显示语言",
+                          value: localEnv.displayLanguages?.[0] ?? "未知",
+                        },
+                      ]
+                    : undefined
+                }
+                canFix={Boolean(report && report.languageMatch === false)}
                 loading={busyAction === "fix-lang"}
                 disabled={busyAction !== null}
                 onFix={() => void applyFix("fix-lang")}
@@ -1278,6 +1331,13 @@ export function EnvView() {
             </div>
 
             {/* 2. 主动连通性双卡：5 次质量短测 + 双栈与多源时钟 */}
+            <SystemDiagnosticsPanel
+              contextKey={probeContextKey}
+              compareContext={diagnosticsCompareContext}
+              contextCoordinator={diagContextCoordRef.current}
+              invalidationToken={diagInvalidationToken}
+            />
+
             <div className="grid grid-cols-2 gap-2.5">
               <div className="lg-card flex flex-col justify-between rounded-[22px] p-3.5">
                 <div>
@@ -1674,6 +1734,7 @@ function EnvAlignCard({
   matched,
   current,
   target,
+  extraRows,
   canFix,
   loading,
   disabled,
@@ -1681,9 +1742,10 @@ function EnvAlignCard({
 }: {
   icon: ReactNode;
   title: string;
-  matched?: boolean;
+  matched?: boolean | null;
   current: string;
   target: string;
+  extraRows?: Array<{ label: string; value: string }>;
   canFix: boolean;
   loading: boolean;
   disabled: boolean;
@@ -1702,12 +1764,18 @@ function EnvAlignCard({
             {matched !== undefined && (
               <span
                 className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-                  matched
+                  matched === true
                     ? "bg-emerald-500/12 text-emerald-600 dark:text-emerald-400"
-                    : "lg-stage text-slate-500 dark:text-slate-400"
+                    : matched === null
+                      ? "bg-slate-500/12 text-slate-500 dark:text-slate-400"
+                      : "lg-stage text-slate-500 dark:text-slate-400"
                 }`}
               >
-                {matched ? "已一致" : "有差异"}
+                {matched === true
+                  ? "已一致"
+                  : matched === null
+                    ? "未知"
+                    : "有差异"}
               </span>
             )}
             {canFix && (
@@ -1727,6 +1795,20 @@ function EnvAlignCard({
         <div className="space-y-1 text-[11px]">
           <InfoRow label="本机当前" value={current} />
           <InfoRow label="出口参考" value={target} muted />
+          {extraRows?.map((row) => (
+            <div
+              key={row.label}
+              className="flex items-start justify-between gap-2 text-[10.5px]"
+            >
+              <span className="shrink-0 text-slate-400">{row.label}</span>
+              <span
+                title={row.value}
+                className="min-w-0 break-words text-right font-mono text-slate-500 dark:text-slate-400"
+              >
+                {row.value}
+              </span>
+            </div>
+          ))}
         </div>
       </div>
     </div>
