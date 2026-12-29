@@ -17,6 +17,7 @@ import {
   switchClashOutbound,
 } from "../lib/clashApi";
 import { describeCoreFailure } from "../lib/coreConnectFailure";
+import { VPN365, VPN365_UNAVAILABLE, vpn365Warning, type Vpn365Endpoint } from "../lib/vpn365";
 import { parsePrivacyExceptions, readPrivacySettings, type PrivacySettings } from "../lib/strictPrivacy";
 import {
   countAiSuiteActiveConnections,
@@ -57,6 +58,7 @@ import {
   setAutostartEnabled,
   getLeakGuardStatus,
   getSysProxyState,
+  getVpn365Endpoint,
   readClipboardText,
   releaseLeakGuard,
   releaseWindowToTray,
@@ -169,6 +171,17 @@ const STRICT_DEFAULTS = {
   fakeIpEnabled: true,
 } as const;
 const PRIVACY_LOCKED = "请先在首页关闭严格隐私模式";
+
+function vpn365Policy(state: PersistedAppState, privacy = state.privacy) {
+  return {
+    ...STRICT_DEFAULTS,
+    selectedOutbound: VPN365,
+    privacy: { ...privacy, enabled: true },
+    tunMode: true,
+    sysProxy: false,
+    sysProxyBeforeTun: state.tunMode ? state.sysProxyBeforeTun : state.sysProxy,
+  };
+}
 
 export interface RulesDraft {
   forceProxyText: string;
@@ -313,6 +326,7 @@ export type ReloadOutcomeStatus =
   | "superseded";
 
 export interface AppStoreDependencies {
+  getVpn365Endpoint?: typeof getVpn365Endpoint;
   storage?: StateStorage | null;
   telemetryStore?: UseBoundStore<StoreApi<TelemetryState>>;
   onPartialize?: (persisted: PersistedAppState) => void;
@@ -441,10 +455,11 @@ export interface AppState extends PersistedAppState {
   autostartEnabled: boolean;
   autostartBusy: boolean;
   showTunPrivilegeModal: boolean;
-  elevationModalMode: "tun" | "admin-only";
+  elevationModalMode: "tun" | "admin-only" | "vpn365";
   /** 已核实的管理员权限残留内核无法结束，界面提供提权重启。 */
   elevatedOrphanBlocked: boolean;
   proxyHijackedBy: string | null;
+  vpn365Warning: string | null;
   /** 内核仍连接，但当前出站探测失败。仅运行时，不写入持久化。 */
   egressUnreachable: boolean;
   batchTesting: boolean;
@@ -481,7 +496,7 @@ export interface AppState extends PersistedAppState {
   pushToast: (type: ToastItem["type"], message: string) => void;
   dismissToast: (id: string) => void;
   setShowTunPrivilegeModal: (show: boolean) => void;
-  openElevationModal: (mode?: "tun" | "admin-only") => void;
+  openElevationModal: (mode?: "tun" | "admin-only" | "vpn365") => void;
 
   initializeApp: () => Promise<void>;
   connectCore: () => Promise<void>;
@@ -491,6 +506,7 @@ export interface AppState extends PersistedAppState {
     silentToast?: boolean,
     allowRollback?: boolean,
     privacyUpdate?: PrivacySettings,
+    switchSelection?: string,
   ) => Promise<ReloadOutcomeStatus>;
 
   toggleSysProxy: (source?: "window" | "tray" | "internal") => Promise<void>;
@@ -645,7 +661,7 @@ export function migratePersistedState(
     typeof raw.selectedOutbound === "string" ? raw.selectedOutbound : "auto";
 
   let nextSelected = "auto";
-  if (oldSelected === "auto" || oldSelected === "direct") {
+  if (oldSelected === "auto" || oldSelected === "direct" || oldSelected === VPN365) {
     nextSelected = oldSelected;
   } else if (needsLegacyTagMigration) {
     const matches = keptNodes.filter(
@@ -683,14 +699,11 @@ export function migratePersistedState(
   );
 
   const privacy = readPrivacySettings(raw.privacy);
+  if (nextSelected === VPN365) privacy.enabled = true;
   const exitLocked = raw.exitLock === true || privacy.enabled;
   if (exitLocked && oldSelected !== "auto" && oldSelected !== "direct") {
     nextSelected = oldSelected;
-  } else if (
-    nextSelected !== "auto" &&
-    nextSelected !== "direct" &&
-    !normalizedNodes.some((n) => n.id === nextSelected)
-  ) {
+  } else if (!isSelectionValid(normalizedNodes, nextSelected)) {
     nextSelected = "auto";
   }
 
@@ -964,8 +977,12 @@ function captureEffectiveSnapshot(state: AppState): EffectiveRuntimeSnapshot {
 }
 
 function isSelectionValid(nodes: ProxyNode[], selectedOutbound: string): boolean {
-  if (selectedOutbound === "auto" || selectedOutbound === "direct") return true;
+  if (selectedOutbound === "auto" || selectedOutbound === "direct" || selectedOutbound === VPN365) return true;
   return nodes.some((n) => n.id === selectedOutbound);
+}
+
+function hasOutbound(state: Pick<AppState, "nodes" | "selectedOutbound">): boolean {
+  return state.nodes.length > 0 || state.selectedOutbound === VPN365;
 }
 
 function isSameEffectiveNodesAndTags(nodes: ProxyNode[]): boolean {
@@ -1209,6 +1226,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
       ((isCurrent) => crossCheckExitCountryImpl(fetchProxyProbe, isCurrent)),
     setWindowsSystemProxy: deps.setWindowsSystemProxy ?? setWindowsSystemProxy,
     getSysProxyState: deps.getSysProxyState ?? getSysProxyState,
+    getVpn365Endpoint: deps.getVpn365Endpoint ?? getVpn365Endpoint,
     checkAdminPrivilege: deps.checkAdminPrivilege ?? checkAdminPrivilege,
     elevateForTun: deps.elevateForTun ?? elevateForTun,
     syncTrayState: deps.syncTrayState ?? syncTrayState,
@@ -1280,6 +1298,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
   let reloadRulesOverride: RulesDraft | undefined;
   let refreshChain: Promise<unknown> = Promise.resolve();
   let lastEffectiveSnapshot: EffectiveRuntimeSnapshot | null = null;
+  let activeVpn365Port: number | null = null;
   const unlistenFns: (() => void)[] = [];
 
   function stopTelemetryAndTimers() {
@@ -1357,7 +1376,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
             : "auto"
           : s.selectedOutbound === "direct"
             ? "direct"
-            : (displayMap.get(s.selectedOutbound) ?? "auto");
+            : s.selectedOutbound === VPN365 ? "365VPN" : (displayMap.get(s.selectedOutbound) ?? "auto");
 
       const selectedOutboundTag = resolveSelectedOutboundTag(
         s.nodes,
@@ -1643,7 +1662,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
           if (watchSelector && !st.connecting) void reconcileSelector();
           if (!st.windowVisible) return;
 
-          const winner = await resolveDeps.queryAutoWinnerNode();
+          const winner = st.selectedOutbound === VPN365 ? null : await resolveDeps.queryAutoWinnerNode();
           if (winner && winner !== get().autoWinnerNode) {
             const prevWinner = get().autoWinnerNode;
             set({ autoWinnerNode: winner });
@@ -1677,6 +1696,16 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
           }
 
           const latest = get();
+          if (latest.selectedOutbound === VPN365 && !latest.connecting) {
+            const epoch = lifecycleEpoch;
+            const [ep, reg] = await Promise.all([
+              resolveDeps.getVpn365Endpoint().catch(() => null),
+              latest.tunMode ? resolveDeps.getSysProxyState() : null,
+            ]);
+            if (epoch !== lifecycleEpoch || !get().connected) return;
+            const warning = vpn365Warning(activeVpn365Port, ep, latest.tunMode, !!reg?.enabled);
+            if (warning !== get().vpn365Warning) set({ vpn365Warning: warning });
+          }
           if (latest.sysProxy && !latest.tunMode) {
             const reg = await resolveDeps.getSysProxyState();
             let hijacked: string | null = null;
@@ -1702,7 +1731,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
       }, 4000);
     };
 
-    const buildConfigPayload = (state: AppState, rulesOverride?: RulesDraft) => {
+    const buildConfigPayload = (state: AppState, rulesOverride?: RulesDraft, vpn365?: Vpn365Endpoint) => {
       const rulesUsed = rulesOverride ?? confirmedRulesDraft(state);
       const usableNodes = omitUnsupportedCertPinNodes(state.nodes);
       const normalizedNodes = isSameEffectiveNodesAndTags(usableNodes)
@@ -1728,6 +1757,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
       const configObj = buildSingBoxConfig({
         nodes: normalizedNodes,
         selectedOutbound: validSelection,
+        vpn365,
         routingMode: state.routingMode,
         tunMode: state.tunMode,
         forceProxyText: rulesUsed.forceProxyText,
@@ -1752,7 +1782,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
             : "auto"
           : validSelection === "direct"
             ? "direct"
-            : (displayMap.get(validSelection) ?? "auto");
+            : validSelection === VPN365 ? "365VPN" : (displayMap.get(validSelection) ?? "auto");
 
       const selectedOutboundTag = resolveSelectedOutboundTag(
         normalizedNodes,
@@ -1768,6 +1798,11 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
         rulesUsed,
       };
     };
+
+    // 365VPN 独占代理出站，修改其他订阅不改变这份运行配置。
+    const nodeConfigKey = (state: AppState) => state.selectedOutbound === VPN365
+      ? VPN365
+      : buildConfigPayload(state).configJson;
 
     const snapshotForSentConfig = (
       state: AppState,
@@ -1858,7 +1893,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
         (node) =>
           shareUriRequiresUnsupportedCertPin(node.rawUri) && node.id !== lockedKeep,
       );
-      if (skipped.length === 0) return current.length > 0;
+      if (skipped.length === 0) return hasOutbound(get());
       const lockedId = get().exitLock ? get().selectedOutbound : "";
       const usable = current.filter(
         (node) =>
@@ -1870,7 +1905,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
         : isSelectionValid(usable, previous)
           ? previous
           : "auto";
-      const stayedDisconnected = usable.length === 0;
+      const stayedDisconnected = usable.length === 0 && nextSelected !== VPN365;
       const effect: CertPinSkipEffect | undefined = stayedDisconnected
         ? "stay-disconnected"
         : nextSelected === "auto" &&
@@ -1889,7 +1924,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
           formatCertPinSkipSummary(skipped.length, effect),
         );
       }
-      return usable.length > 0;
+      return !stayedDisconnected;
     };
 
     const enqueueRefresh = <T>(task: () => Promise<T>): Promise<T> => {
@@ -1989,7 +2024,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
       const beforeIds = get().nodes.map((node) => node.id);
       const beforeSelected = get().selectedOutbound;
       const wasConnected = get().connected;
-      const beforeJson = buildConfigPayload(get()).configJson;
+      const beforeJson = nodeConfigKey(get());
       const retained = retainLockedSubscriptionNode(
         get().nodes,
         ensureUniqueTags(mergeSubscriptionNodes(get().nodes, updates)),
@@ -2030,7 +2065,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
       const skippedLinks = results.flatMap((result) => result.skipped);
       const pinSkipped = skippedLinks.length;
       const pinDropped = pinSkipped > 0 && removedCount > 0;
-      const stayedDisconnected = get().nodes.length === 0;
+      const stayedDisconnected = !hasOutbound(get());
       const fellBack =
         nextSelected === "auto" &&
         beforeSelected !== "auto" &&
@@ -2045,7 +2080,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
       }
 
       const configChanged =
-        buildConfigPayload(get()).configJson !== beforeJson;
+        nodeConfigKey(get()) !== beforeJson;
       if (pinDropped && !wasConnected && get().connecting) {
         await get().disconnectCore();
       }
@@ -2054,7 +2089,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
       }
 
       if (wasConnected && configChanged) {
-        if (get().nodes.length === 0) {
+        if (!hasOutbound(get())) {
           await get().disconnectCore();
         } else {
           const status = await get().reloadCoreConfig(true, !pinDropped);
@@ -2152,7 +2187,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
       const tag = await readSelector();
       if (session.aborted || readId !== selectorReadSeq || !get().connected || !tag) return;
       const current = get();
-      const selection = tag === "auto" || tag === "direct"
+      const selection = tag === "auto" || tag === "direct" || tag === VPN365
         ? tag
         : current.nodes.find((node) => node.tag === tag)?.id;
       if (!selection) {
@@ -2194,14 +2229,22 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
         get().pushToast("error", lockRefusal);
         return "locked";
       }
-      const exists =
-        input.selection === "auto" ||
-        input.selection === "direct" ||
-        cur.nodes.some((node) => node.id === input.selection);
+      const exists = isSelectionValid(cur.nodes, input.selection);
       const tagNow = resolveSelectedOutboundTag(cur.nodes, input.selection);
       if (!exists || tagNow !== input.expectedTag) {
         get().pushToast("error", "目标节点已被移除或变更，已取消切换");
         return "cancelled";
+      }
+
+      // 切换到 365VPN 会同步启用严格隐私规则，成功提交前保留旧选择。
+      if (input.selection === VPN365) {
+        const status = await cur.reloadCoreConfig(true, true, undefined, input.selection);
+        if (status !== "applied") return status === "cancelled" ? "cancelled" : "failed";
+        invalidateGeoCrossCheck();
+        telemetryStore.getState().appendNetworkEvent({
+          type: "manual_switch", reasonCode: "outbound_switched", summary: "手动切换代理出站成功",
+        });
+        return "switched";
       }
 
       const writeId = ++outboundWriteSeq;
@@ -2311,6 +2354,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
       elevationModalMode: "tun",
       elevatedOrphanBlocked: false,
       proxyHijackedBy: null,
+      vpn365Warning: null,
       egressUnreachable: false,
       batchTesting: false,
       toasts: [],
@@ -2416,11 +2460,12 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
           })(),
         ]);
 
+        activeVpn365Port = ctx.vpn365Port ?? null;
         const purgedCertPins = get().certPinPurged;
         try {
           await resolveDeps.settleCachedCoreConfig(
             purgedCertPins,
-            buildConfigPayload(get()).configJson,
+            get().selectedOutbound === VPN365 ? undefined : buildConfigPayload(get()).configJson,
           );
         } catch {
           // 缓存结算失败时不阻断启动；无策略标记的旧文件仍不能被托盘重连复用
@@ -2455,10 +2500,10 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
         const willAutoConnect =
           ctx.isColdStart &&
           !coldBlockedEarly &&
-          ((ctx.relaunchTun && ctx.isAdmin && get().nodes.length > 0) ||
+          ((ctx.relaunchTun && ctx.isAdmin && hasOutbound(get())) ||
             ((ctx.silent || get().autoRestoreConnect) &&
               get().lastConnected &&
-              get().nodes.length > 0));
+              hasOutbound(get())));
         const deferSubRefresh = (get().leakGuard && willAutoConnect) ||
           (get().privacy.enabled && !ctx.coreRunning);
         const coldFullRefresh =
@@ -2695,6 +2740,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
             sysProxy: ctx.preferredSysProxy,
             tunMode: ctx.tunMode,
             routingMode: normalizeRoutingMode(ctx.routingMode, get().routingMode),
+            ...(get().selectedOutbound === VPN365 ? vpn365Policy(get()) : {}),
             autoWinnerNode: null,
             proxyHijackedBy: null,
           });
@@ -2730,7 +2776,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
             tunMode: true,
             sysProxy: false,
           });
-          if (get().nodes.length > 0) {
+          if (hasOutbound(get())) {
             await get().connectCore();
             if (deferSubRefresh && get().connected) {
               await (get().autoRefreshSubs
@@ -2750,7 +2796,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
           !coldStartBlockedByElevatedOrphan &&
           (ctx.silent || get().autoRestoreConnect) &&
           get().lastConnected &&
-          get().nodes.length > 0
+          hasOutbound(get())
         ) {
           if (get().tunMode && !ctx.isAdmin) {
             if (get().leakGuard) {
@@ -2808,11 +2854,11 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
           return;
         }
 
-        const hadNodes = state.nodes.length > 0;
+        const hadNodes = hasOutbound(state);
         if (!dropUnsupportedCertPinNodes(true)) {
           set({ activeTab: "nodes" });
           if (!hadNodes) {
-            state.pushToast("info", "节点库为空，请先剪贴板导入节点或添加订阅");
+            state.pushToast("info", "请先选择 365VPN、导入节点或添加订阅");
           } else {
             await resolveDeps.settleCachedCoreConfig(true);
           }
@@ -2837,14 +2883,23 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
           let res: CoreApplyResult;
           while (true) {
             const current = get();
-            const payload = buildConfigPayload(current);
-            if (payload.normalizedNodes.length === 0) {
+            const vpn365 = current.selectedOutbound === VPN365
+              ? await resolveDeps.getVpn365Endpoint().catch(() => null) : null;
+            if (myEpoch !== lifecycleEpoch) return;
+            if (current.selectedOutbound === VPN365 && !vpn365) {
+              set({ connecting: false });
+              get().pushToast("error", VPN365_UNAVAILABLE);
+              return;
+            }
+            const payload = buildConfigPayload(current, undefined, vpn365 ?? undefined);
+            if (!payload.normalizedNodes.length && payload.validSelection !== VPN365) {
               await get().disconnectCore();
               return;
             }
 
             res = await resolveDeps.applyLayNetCoreConfig({
               configJson: payload.configJson,
+              vpn365Port: vpn365?.port,
               sysProxy: current.sysProxy,
               tunMode: current.tunMode,
               routingMode: current.routingMode,
@@ -2863,7 +2918,8 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
             }
 
             const latest = get();
-            const latestPayload = buildConfigPayload(latest);
+            if (latest.selectedOutbound !== current.selectedOutbound) continue;
+            const latestPayload = buildConfigPayload(latest, undefined, vpn365 ?? undefined);
             if (
               latestPayload.configJson !== payload.configJson ||
               latest.sysProxy !== current.sysProxy ||
@@ -2875,7 +2931,9 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
             if (res.status !== "applied") break;
 
             const sent = snapshotForSentConfig(current, payload);
+            activeVpn365Port = vpn365?.port ?? null;
             set({
+              vpn365Warning: null,
               nodes: payload.normalizedNodes,
               selectedOutbound: payload.validSelection,
               ...promoteSentRules(payload.rulesUsed),
@@ -3001,14 +3059,24 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
         }
       },
 
-      reloadCoreConfig: async (silentToast = false, allowRollback = true, privacyUpdate) => {
+      reloadCoreConfig: async (silentToast = false, allowRollback = true, privacyUpdate, switchSelection) => {
         const rulesOverride = reloadRulesOverride;
         reloadRulesOverride = undefined;
         if (!get().connected) return "failed";
+        if (switchSelection !== undefined && exitLockSwitchRefusal(get(), switchSelection)) {
+          return "failed";
+        }
         // 严格模式及其例外只在内核确认提交后写入偏好。失败继续沿用原策略。
-        const privacyPatch = privacyUpdate
-          ? { ...(privacyUpdate.enabled ? STRICT_DEFAULTS : {}), privacy: privacyUpdate }
-          : {};
+        const selected = switchSelection ?? get().selectedOutbound;
+        if (selected === VPN365 && privacyUpdate?.enabled === false) {
+          get().pushToast("error", "365VPN 必须保持严格隐私模式，请先断开 LayNet");
+          return "failed";
+        }
+        const privacyPatch = selected === VPN365
+          ? vpn365Policy(get(), privacyUpdate)
+          : privacyUpdate
+            ? { ...(privacyUpdate.enabled ? STRICT_DEFAULTS : {}), privacy: privacyUpdate }
+            : {};
         const locked = exitLockApplyRefusal(
           { ...get(), ...privacyPatch },
           (node) =>
@@ -3025,7 +3093,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
           return "failed";
         }
 
-        const s = { ...get(), ...privacyPatch };
+        const s = { ...get(), ...privacyPatch, selectedOutbound: selected };
         const wasUnreachable = s.egressUnreachable;
         const myEpoch = ++lifecycleEpoch;
         invalidateEgressRound();
@@ -3033,6 +3101,24 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
         set({ connecting: true });
 
         try {
+          const vpn365 = s.selectedOutbound === VPN365
+            ? await resolveDeps.getVpn365Endpoint().catch(() => null) : null;
+          if (myEpoch !== lifecycleEpoch) return "cancelled";
+          if (s.selectedOutbound === VPN365 && !vpn365) {
+            settleInterruptedApply(true, allowRollback);
+            get().pushToast("error", VPN365_UNAVAILABLE);
+            return "failed";
+          }
+          if (vpn365) {
+            const admin = await resolveDeps.checkAdminPrivilege().catch(() => false);
+            if (myEpoch !== lifecycleEpoch) return "cancelled";
+            if (!admin) {
+              settleInterruptedApply(true, allowRollback);
+              get().openElevationModal("vpn365");
+              return "failed";
+            }
+            set({ isAdmin: true });
+          }
           const {
             normalizedNodes,
             validSelection,
@@ -3040,10 +3126,11 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
             configJson,
             activeNodeDisplay,
             rulesUsed,
-          } = buildConfigPayload(s, rulesOverride);
+          } = buildConfigPayload(s, rulesOverride, vpn365 ?? undefined);
 
           const res = await resolveDeps.applyLayNetCoreConfig({
             configJson,
+            vpn365Port: vpn365?.port,
             sysProxy: s.sysProxy,
             tunMode: s.tunMode,
             routingMode: s.routingMode,
@@ -3073,7 +3160,9 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
                 rulesUsed,
               },
             );
+            activeVpn365Port = vpn365?.port ?? null;
             set({
+              vpn365Warning: null,
               ...privacyPatch,
               nodes: normalizedNodes,
               selectedOutbound: validSelection,
@@ -3216,6 +3305,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
       },
 
       reclaimSystemProxy: async () => {
+        if (get().privacy.enabled) return get().pushToast("info", PRIVACY_LOCKED);
         try {
           await resolveDeps.setWindowsSystemProxy(true, 7890);
           set({ sysProxy: true, proxyHijackedBy: null });
@@ -3290,7 +3380,16 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
           }
           return;
         }
+        const previous = get();
+        if (modalMode === "vpn365" && exitLockSwitchRefusal(previous, VPN365)) return;
         const prev = {
+          selectedOutbound: previous.selectedOutbound,
+          routingMode: previous.routingMode,
+          exitLock: previous.exitLock,
+          leakGuard: previous.leakGuard,
+          dnsLeakProtection: previous.dnsLeakProtection,
+          fakeIpEnabled: previous.fakeIpEnabled,
+          privacy: previous.privacy,
           sysProxyBeforeTun: get().sysProxyBeforeTun,
           tunMode: get().tunMode,
           sysProxy: get().sysProxy,
@@ -3298,10 +3397,11 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
         };
         try {
           set({
-            sysProxyBeforeTun: get().sysProxy,
+            sysProxyBeforeTun: previous.tunMode ? previous.sysProxyBeforeTun : previous.sysProxy,
             tunMode: true,
             sysProxy: false,
             lastConnected: true,
+            ...(modalMode === "vpn365" ? vpn365Policy(previous) : {}),
           });
           await resolveDeps.elevateForTun({ enableTun: true });
         } catch (err) {
@@ -3404,7 +3504,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
       selectOutbound: async (idOrBuiltin) => {
         const nodes = get().nodes;
         const resolvedSelection =
-          idOrBuiltin === "auto" || idOrBuiltin === "direct"
+          idOrBuiltin === "auto" || idOrBuiltin === "direct" || idOrBuiltin === VPN365
             ? idOrBuiltin
             : (nodes.find((n) => n.id === idOrBuiltin || n.tag === idOrBuiltin)
                 ?.id ?? "auto");
@@ -3415,7 +3515,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
         }
         if (!get().connected) {
           clearPendingOutboundSwitch();
-          set({ selectedOutbound: resolvedSelection });
+          set(resolvedSelection === VPN365 ? vpn365Policy(get()) : { selectedOutbound: resolvedSelection });
           syncTray();
           return;
         }
@@ -3430,7 +3530,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
       requestOutboundSwitch: async (idOrBuiltin) => {
         const state = get();
         const resolvedSelection =
-          idOrBuiltin === "auto" || idOrBuiltin === "direct"
+          idOrBuiltin === "auto" || idOrBuiltin === "direct" || idOrBuiltin === VPN365
             ? idOrBuiltin
             : state.nodes.find(
                 (n) => n.id === idOrBuiltin || n.tag === idOrBuiltin,
@@ -3454,7 +3554,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
 
         if (!state.connected) {
           clearPendingOutboundSwitch();
-          set({ selectedOutbound: resolvedSelection });
+          set(resolvedSelection === VPN365 ? vpn365Policy(state) : { selectedOutbound: resolvedSelection });
           syncTray();
           return "switched";
         }
@@ -3475,7 +3575,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
             ? "自动选择"
             : resolvedSelection === "direct"
               ? "直连模式"
-              : (displayMap.get(resolvedSelection) ?? targetTag);
+              : resolvedSelection === VPN365 ? "365VPN" : (displayMap.get(resolvedSelection) ?? targetTag);
 
         const mySeq = ++switchCheckSeq;
         const sessionEpoch = lifecycleEpoch;
@@ -3525,10 +3625,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
           return "locked";
         }
         const currentNodes = currentState.nodes;
-        const stillExists =
-          resolvedSelection === "auto" ||
-          resolvedSelection === "direct" ||
-          currentNodes.some((n) => n.id === resolvedSelection);
+        const stillExists = isSelectionValid(currentNodes, resolvedSelection);
         if (!stillExists) {
           activeSwitchCheckTarget = null;
           set({ checkingOutboundSwitch: false });
@@ -3550,7 +3647,8 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
         activeSwitchCheckTarget = null;
         set({ checkingOutboundSwitch: false });
 
-        if (!shouldPromptSwitch(analysis)) {
+        const reloadsCore = resolvedSelection === VPN365 || state.selectedOutbound === VPN365;
+        if (!shouldPromptSwitch(analysis) && !(reloadsCore && snap?.connections.length)) {
           return performOutboundWrite({
             selection: resolvedSelection,
             expectedTag: targetTag,
@@ -3749,7 +3847,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
 
         const wasConnected = get().connected;
         const beforeConfigJson = wasConnected
-          ? buildConfigPayload(get()).configJson
+          ? nodeConfigKey(get())
           : "";
 
         const cleanName = patch.name.trim() || prevTarget.name;
@@ -3793,7 +3891,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
         const normalized = ensureUniqueTags(updatedList);
         set({ nodes: normalized });
         if (wasConnected) {
-          const afterConfigJson = buildConfigPayload(get()).configJson;
+          const afterConfigJson = nodeConfigKey(get());
           // 仅修改节点显示名称时，底层 outbound 配置零变化，无需杀进程重启内核断流
           if (afterConfigJson === beforeConfigJson) {
             if (lastEffectiveSnapshot) {
@@ -3843,7 +3941,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
           get().selectedOutbound === id ? "auto" : get().selectedOutbound;
         set({ nodes: remaining, selectedOutbound: nextSelected });
         if (get().connected) {
-          if (remaining.length === 0) {
+          if (!hasOutbound(get())) {
             await get().disconnectCore();
           } else {
             await get().reloadCoreConfig(true);
@@ -3876,7 +3974,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
             : "auto";
           set({ nodes: remaining, selectedOutbound: nextSelected });
           if (get().connected) {
-            if (remaining.length === 0) {
+            if (!hasOutbound(get())) {
               await get().disconnectCore();
             } else {
               await get().reloadCoreConfig(true);
@@ -3887,8 +3985,11 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
           get().pushToast("info", "已清空手动导入节点（订阅已保留）");
           return;
         }
-        set({ nodes: [], subscriptions: [], selectedOutbound: "auto" });
-        if (get().connected) {
+        const keep365 = get().selectedOutbound === VPN365;
+        set({ nodes: [], subscriptions: [], selectedOutbound: keep365 ? VPN365 : "auto" });
+        if (get().connected && keep365) {
+          await get().reloadCoreConfig(true);
+        } else if (get().connected) {
           await get().disconnectCore();
         } else {
           syncTray();
@@ -4006,7 +4107,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
             : "auto",
         }));
         if (get().connected) {
-          if (remainingNodes.length === 0) {
+          if (!hasOutbound(get())) {
             await get().disconnectCore();
           } else {
             await get().reloadCoreConfig(true);
@@ -4017,6 +4118,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
       },
 
       testSingleNodeDelay: async (idOrTag) => {
+        if (get().selectedOutbound === VPN365) return;
         if (!get().connected) {
           await get().connectCore();
           if (!get().connected) return;
@@ -4048,6 +4150,7 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
       },
 
       testAllNodesDelay: async () => {
+        if (get().selectedOutbound === VPN365) return;
         if (get().batchTesting) return;
         if (get().nodes.length === 0) {
           get().pushToast("info", "暂无可测速节点");
@@ -4304,6 +4407,11 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
           return false;
         }
         const privacy = readPrivacySettings({ ...settings, exceptions: parsed.text });
+        const leave365 = cur.selectedOutbound === VPN365 && !privacy.enabled;
+        if (leave365 && cur.connected) {
+          cur.pushToast("info", "请先断开 LayNet，再退出 365VPN 严格隐私模式");
+          return false;
+        }
         if (!privacy.enabled && !cur.privacy.enabled) {
           set({ privacy });
           cur.pushToast("success", "已保存例外，开启严格隐私模式后生效");
@@ -4327,9 +4435,13 @@ export function createAppStore(deps: AppStoreDependencies = {}): CreatedAppStore
           }
           if (get().connected || get().connecting || get().selectedOutbound !== cur.selectedOutbound ||
               get().tunMode !== cur.tunMode || get().privacy !== cur.privacy) return false;
-          set({ ...(privacy.enabled ? STRICT_DEFAULTS : {}), privacy });
+          set({
+            ...(privacy.enabled ? STRICT_DEFAULTS : {}),
+            ...(leave365 ? { selectedOutbound: "auto", exitLock: false, lastConnected: false } : {}),
+            privacy,
+          });
           syncTray();
-          cur.pushToast("success", "隐私设置已保存，下次连接生效");
+          cur.pushToast("success", leave365 ? "已退出 365VPN，保持断开并保留断网保护" : "隐私设置已保存，下次连接生效");
           return true;
         }
         if ((await cur.reloadCoreConfig(true, true, privacy)) !== "applied") return false;

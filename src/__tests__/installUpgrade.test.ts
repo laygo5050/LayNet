@@ -45,11 +45,11 @@ function readPackageVersion(file: string): string {
   return parsed.version as string;
 }
 
-test("package, tauri, and cargo versions stay in sync at 0.1.3", () => {
+test("package, tauri, and cargo versions stay in sync at 0.1.4", () => {
   const pkg = readPackageVersion("package.json");
   const tauri = readPackageVersion("src-tauri/tauri.conf.json");
   const cargo = readPackageVersion("src-tauri/Cargo.toml");
-  assert.equal(pkg, "0.1.3");
+  assert.equal(pkg, "0.1.4");
   assert.equal(tauri, pkg);
   assert.equal(cargo, pkg);
   assert.equal(APP_VERSION, pkg);

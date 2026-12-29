@@ -438,10 +438,19 @@ test("TUN mode QUIC reject stays after direct & forceDirect and skips domestic C
       r.action === "predefined" &&
       r.rcode === "NOERROR",
   );
+  const idxHttpsSvcbNoError = tunDns.rules.findIndex(
+    (r) =>
+      Array.isArray(r.query_type) &&
+      r.query_type.includes("HTTPS") &&
+      r.query_type.includes("SVCB") &&
+      r.action === "predefined" &&
+      r.rcode === "NOERROR",
+  );
   const idxDirectDns = tunDns.rules.findIndex((r) => r.clash_mode === "direct");
   assert.ok(idxPrivateDns >= 0);
   assert.ok(idxAaaaNoError > idxPrivateDns);
-  assert.ok(idxDirectDns > idxAaaaNoError);
+  assert.ok(idxHttpsSvcbNoError > idxAaaaNoError);
+  assert.ok(idxDirectDns > idxHttpsSvcbNoError);
 
   const cfgSysProxy = buildSingBoxConfig({
     nodes: [node],

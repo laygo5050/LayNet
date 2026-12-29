@@ -3,6 +3,7 @@ import {
   AI_SUITE_FORCE_PROXY_PROCESSES,
 } from "./configBuilder";
 import type { ClashConnection, ProxyNode, RoutingMode } from "../types/proxy";
+import { VPN365 } from "./vpn365";
 
 export const EXIT_LOCK_SWITCH_MESSAGE = "出口已锁定，请先解锁再切换";
 export const EXIT_LOCK_DELETE_MESSAGE = "出口已锁定，请先解锁再删除";
@@ -29,7 +30,7 @@ export function isConcreteSelectedNode(
 
 export function exitLockEnableRefusal(state: ExitLockState): string | null {
   if (state.routingMode === "direct") return EXIT_LOCK_ENABLE_DIRECT_MESSAGE;
-  if (!isConcreteSelectedNode(state.nodes, state.selectedOutbound)) {
+  if (state.selectedOutbound !== VPN365 && !isConcreteSelectedNode(state.nodes, state.selectedOutbound)) {
     return EXIT_LOCK_ENABLE_NODE_MESSAGE;
   }
   return null;
@@ -41,6 +42,7 @@ export function exitLockSwitchRefusal(
 ): string | null {
   if (!state.exitLock) return null;
   if (nextSelection === state.selectedOutbound) return null;
+  if (state.selectedOutbound === VPN365) return "请先断开 LayNet，再在「严格隐私」中退出 365VPN";
   return EXIT_LOCK_SWITCH_MESSAGE;
 }
 
@@ -64,6 +66,7 @@ export function exitLockApplyRefusal(
   nodeUnsupported: (node: ProxyNode) => boolean,
 ): string | null {
   if (!state.exitLock) return null;
+  if (state.selectedOutbound === VPN365) return null; // 应用配置前另行核实本地监听进程
   const node = isConcreteSelectedNode(state.nodes, state.selectedOutbound);
   if (!node) return EXIT_LOCK_MISSING_MESSAGE;
   if (nodeUnsupported(node)) return EXIT_LOCK_UNUSABLE_MESSAGE;
@@ -155,7 +158,7 @@ export function describeExitLock(input: {
   nodes: ProxyNode[];
 }): ExitLockPosture {
   if (!input.exitLock) return "unlocked";
-  return isConcreteSelectedNode(input.nodes, input.selectedOutbound)
+  return input.selectedOutbound === VPN365 || isConcreteSelectedNode(input.nodes, input.selectedOutbound)
     ? "locked"
     : "missing";
 }

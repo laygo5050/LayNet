@@ -157,6 +157,7 @@ export interface ToastItem {
 }
 
 export interface LaunchContext {
+  vpn365Port?: number | null;
   silent: boolean;
   relaunchTun: boolean;
   isAdmin: boolean;
@@ -171,6 +172,7 @@ export interface LaunchContext {
 }
 
 export interface CoreApplyRequest {
+  vpn365Port?: number;
   configJson: string;
   sysProxy: boolean;
   tunMode: boolean;

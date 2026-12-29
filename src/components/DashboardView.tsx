@@ -27,6 +27,7 @@ import {
   type RoutingConflictAnalysisResult,
 } from "../lib/ruleConflicts";
 import { getNodeDisplayMap, resolveNodeDisplayName } from "../lib/uriParser";
+import { VPN365 } from "../lib/vpn365";
 import {
   confirmedRulesDraft,
   rulesDraftEqual,
@@ -245,6 +246,7 @@ export function DashboardView() {
   const proxyHijackedBy = useAppStore((s) => s.proxyHijackedBy);
   const reclaimSystemProxy = useAppStore((s) => s.reclaimSystemProxy);
   const egressUnreachable = useAppStore((s) => s.egressUnreachable);
+  const vpn365Warning = useAppStore((s) => s.selectedOutbound === VPN365 ? s.vpn365Warning : null);
   const reloadCoreConfig = useAppStore((s) => s.reloadCoreConfig);
   const tunMode = useAppStore((s) => s.tunMode);
   const toggleTunMode = useAppStore((s) => s.toggleTunMode);
@@ -325,6 +327,7 @@ export function DashboardView() {
 
   const activeNodeDisplay = useMemo(() => {
     if (selectedOutbound === null) return "出站待确认";
+    if (selectedOutbound === VPN365) return "365VPN";
     if (nodes.length === 0) return "导入或添加节点";
     if (selectedOutbound === "auto") {
       const winnerLabel = resolveNodeDisplayName(
@@ -606,11 +609,11 @@ export function DashboardView() {
         </div>
       )}
 
-      {connected && egressUnreachable && (
+      {connected && (egressUnreachable || vpn365Warning) && (
         <div className="flex items-center justify-between rounded-full bg-amber-500/10 px-4 py-1.5 text-xs text-amber-800 ring-1 ring-amber-500/25 dark:text-amber-200">
           <div className="flex min-w-0 items-center gap-2">
             <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-500" />
-            <span className="truncate font-medium">已连接，但当前出站探测不通</span>
+            <span className="truncate font-medium">{vpn365Warning || "已连接，但当前出站探测不通"}</span>
           </div>
           <button
             type="button"

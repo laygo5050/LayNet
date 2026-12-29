@@ -1,4 +1,5 @@
 import { tryParseClashSubscription } from "./clashSubscription";
+import { VPN365 } from "./vpn365";
 import type {
   Hy2BbrProfile,
   NodeTransportConfig,
@@ -1144,6 +1145,7 @@ export function parseBatchSubscriptionContent(
 }
 
 export const RESERVED_OUTBOUND_TAGS = new Set([
+  VPN365,
   "proxy",
   "auto",
   "direct",
@@ -1358,6 +1360,7 @@ export function matchSubscriptionNodeIds(
  */
 export function getNodeDisplayMap(nodes: ProxyNode[]): Map<string, string> {
   const used = new Set<string>(RESERVED_OUTBOUND_TAGS);
+  used.add("365VPN");
   const map = new Map<string, string>();
   for (const node of nodes) {
     const baseName = (node.name || `${node.protocol}-${node.server}`).trim();
@@ -1383,6 +1386,7 @@ export function resolveNodeDisplayName(
 ): string | null {
   if (!idOrTag) return null;
   if (idOrTag === "auto") return "自动选择";
+  if (idOrTag === VPN365) return "365VPN";
   if (idOrTag === "direct") return "direct";
   const matched = nodes.find((n) => n.id === idOrTag || n.tag === idOrTag);
   if (!matched) return idOrTag;

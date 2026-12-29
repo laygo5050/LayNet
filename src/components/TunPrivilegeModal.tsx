@@ -55,7 +55,9 @@ export function TunPrivilegeModal() {
         </div>
 
         <p className="mt-3.5 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
-          {isAdminOnly
+          {mode === "vpn365"
+            ? "重启后将选用 365VPN，开启 LayTun、严格隐私和断网保护。只有严格隐私例外可以直连。"
+            : isAdminOnly
             ? "修改系统时区、同步系统时钟或管理提权计划任务需要 Windows 管理员权限，重启后保持当前连接策略。"
             : "TUN 模式接管系统全部三层网络流量，需经 Windows 管理员授权重启后生效。"}
           {import.meta.env.DEV && (

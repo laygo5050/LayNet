@@ -5,6 +5,7 @@ import type {
   RoutingMode,
 } from "../types/proxy";
 import { ensureUniqueTags, omitUnsupportedCertPinNodes } from "./uriParser";
+import { VPN365, vpn365Routes, type Vpn365Endpoint } from "./vpn365";
 import {
   CLAUDE_ASSET_HOSTS, CLAUDE_DOMAINS, CLAUDE_INGRESS, CLAUDE_PROCESSES, EASYCONNECT_HOST, PROTECTED_DOMAINS,
   parsePrivacyExceptions, privacyAppPatterns, type PrivacySettings,
@@ -146,12 +147,19 @@ export const AI_SUITE_FORCE_PROXY_DOMAINS = [
   "statsigapi.net",
   "statsig.com",
   "featuregates.org",
+  "prodregistryv2.org",
+  "beyondwickedmapping.org",
   "sentry.io",
   "stripe.com",
   "stripe.network",
   "stripecdn.com",
+  "sift.com",
+  "siftscience.com",
   "intercom.io",
   "intercomcdn.com",
+  "intercomassets.com",
+  "segment.io",
+  "segment.com",
   // Claude / Anthropic / Claude Code
   ...CLAUDE_DOMAINS,
   // Microsoft Copilot（防止被 geosite-cn 中的 bing.com @cn 误判直连锁区）
@@ -218,7 +226,13 @@ export const ADBLOCK_SAFE_ALLOWLIST_DOMAINS = [
   "statsigapi.net",
   "statsig.com",
   "featuregates.org",
+  "prodregistryv2.org",
+  "beyondwickedmapping.org",
   "stripe.com",
+  "stripe.network",
+  "stripecdn.com",
+  "sift.com",
+  "siftscience.com",
   "github.com",
   "githubusercontent.com",
   "npmjs.org",
@@ -228,6 +242,7 @@ export const ADBLOCK_SAFE_ALLOWLIST_DOMAINS = [
 export interface BuildSingBoxConfigInput {
   nodes: ProxyNode[];
   selectedOutbound: string;
+  vpn365?: Vpn365Endpoint;
   routingMode: RoutingMode;
   tunMode: boolean;
   forceProxyText: string;
@@ -983,6 +998,7 @@ export function resolveSelectedOutboundTag(
   nodes: ProxyNode[],
   selectedOutbound: string,
 ): string {
+  if (selectedOutbound === VPN365) return VPN365;
   const normalizedNodes = ensureUniqueTags(omitUnsupportedCertPinNodes(nodes));
   if (normalizedNodes.length === 0) return "direct";
   if (selectedOutbound === "auto" || selectedOutbound === "direct") {
@@ -1166,11 +1182,12 @@ function buildPrivacyRules(
   if (list.suffixes.length) exceptions.push({ domain_suffix: list.suffixes });
   if (list.cidrs.length) exceptions.push({ ip_cidr: list.cidrs });
 
-  // 公网 A 默认分配 FakeIP。Windows DNS 客户端可能代查，不能根据它的进程
-  // 决定真实解析出口。保留域名到连接阶段，只有命中例外才交给国内 DNS。
+  // 公网 A 默认分配 FakeIP；公网 AAAA 与 HTTPS/SVCB 返回空 NOERROR，阻断双栈泄露、ipv4hint/ipv6hint 绕过 FakeIP 以及 TLS ECH 加密隐藏真实 SNI。
+  // Windows DNS 客户端可能代查，不能根据它的进程决定真实解析出口。保留域名到连接阶段，只有命中例外才交给国内 DNS。
   const dns: Record<string, unknown>[] = [
     { domain_suffix: PRIVATE_LOCAL_SUFFIXES, server: "dns-local" },
     { query_type: ["AAAA"], action: "predefined", rcode: "NOERROR" },
+    { query_type: ["HTTPS", "SVCB"], action: "predefined", rcode: "NOERROR" },
   ];
   for (const matcher of protectedMatchers) {
     dns.push({ ...matcher, query_type: ["A"], server: "dns-fakeip" });
@@ -1218,8 +1235,15 @@ export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<strin
   const brutalDown = input.brutalDownMbps ?? 0;
   const brutalUp = input.brutalUpMbps ?? 0;
   const hy2BbrProfile = input.hy2BbrProfile ?? "standard";
+  const vpn = input.selectedOutbound === VPN365
+    ? vpn365Routes(input.vpn365, mixedPort, clashApiPort)
+    : null;
+  if (vpn && (!input.privacy?.enabled || !input.tunMode || !input.exitLock || input.routingMode !== "global")) {
+    throw new Error("365VPN 仅支持 TUN 严格隐私模式，不能降级到普通分流或直连");
+  }
 
-  const normalizedNodes = ensureUniqueTags(
+  // 365VPN 模式不把其他订阅出站写进内核，测速或缓存也不能改走其他节点。
+  const normalizedNodes = vpn ? [] : ensureUniqueTags(
     omitUnsupportedCertPinNodes(input.nodes).filter(hasValidProtocolConfig),
   );
   const nodeTags = normalizedNodes.map((n) => n.tag);
@@ -1240,11 +1264,12 @@ export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<strin
     Boolean(input.exitLock) &&
     resolvedTag !== "auto" &&
     resolvedTag !== "direct" &&
-    nodeTags.includes(resolvedTag);
+    (vpn !== null || nodeTags.includes(resolvedTag));
   const privacy = input.privacy?.enabled ? input.privacy : null;
   if (privacy && (!input.tunMode || !exitLockConcrete || input.routingMode === "direct")) {
     throw new Error("严格隐私模式需要 TUN 和锁定的代理节点");
   }
+  // 独立候选集合防止 sing-box 从 cache.db 恢复之前的 auto 或 direct。
   const selectorCandidates = exitLockConcrete
     ? [resolvedTag]
     : nodeTags.length > 0
@@ -1264,6 +1289,7 @@ export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<strin
     },
   ];
 
+  if (vpn) outbounds.push(vpn.outbound);
   if (!exitLockConcrete && autoCandidateTags.length > 0) {
     // 3m 低扰动自动择优，剔除机场顶部 127.0.0.1/0.0.0.0 等流量提示假节点，避免周期性高并发探测制造跳 Ping
     outbounds.push({
@@ -1359,6 +1385,11 @@ export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<strin
   const privacyRules = privacy
     ? buildPrivacyRules(privacy, forceProxy, adBlockEnabled ? createAdBlockRejectRule() : null)
     : null;
+  if (vpn && privacyRules) {
+    privacyRules.route.unshift(vpn.transport);
+    // HTTP CONNECT 只承载 TCP。保留 DNS 劫持和明确的直连例外，其余 UDP 不得转直连。
+    privacyRules.route.push({ network: "udp", action: "reject" });
+  }
   const forceProxyDomainMatcher = buildDomainMatcherFields(forceProxy);
   const forceDirectProcessRegexes = buildProcessPathRegexes(forceDirect.processNames);
   const forceProxyProcessRegexes = buildProcessPathRegexes(forceProxy.processNames);
@@ -1405,11 +1436,18 @@ export function buildSingBoxConfig(input: BuildSingBoxConfigInput): Record<strin
     },
   );
   if (input.tunMode) {
-    dnsRules.push({
-      query_type: ["AAAA"],
-      action: "predefined",
-      rcode: "NOERROR",
-    });
+    dnsRules.push(
+      {
+        query_type: ["AAAA"],
+        action: "predefined",
+        rcode: "NOERROR",
+      },
+      {
+        query_type: ["HTTPS", "SVCB"],
+        action: "predefined",
+        rcode: "NOERROR",
+      },
+    );
   }
   if (!exitLockConcrete) {
     dnsRules.push({

@@ -732,6 +732,24 @@ unsafe fn apply_wininet_restore(plan: &WininetRestore) -> Result<(), String> {
     Ok(())
 }
 
+/// LayTun 接管时，避免应用通过 WinINet 直接送到已核实的 365VPN 端口，绕开分流。
+/// 不动其他代理、环境变量或 LayNet 的备份。
+#[cfg(windows)]
+pub fn detach_vpn365_system_proxy(port: u16) -> Result<(), String> {
+    let state = get_system_proxy_state();
+    if should_release_wininet_proxy(&state, port) {
+        let flags = unsafe { query_wininet_flags() }.ok_or("无法读取 365VPN 系统代理设置")?;
+        unsafe {
+            apply_wininet_restore(&WininetRestore {
+                flags: flags & !WININET_FLAG_PROXY,
+                server: None,
+                bypass: None,
+            })?;
+        }
+    }
+    Ok(())
+}
+
 /// 仅当 LayNet 仍接管系统代理或环境变量时安全释放，不覆盖用户后续切换的外部代理
 pub fn release_laynet_system_proxy(port: u16) -> Result<bool, String> {
     #[cfg(windows)]

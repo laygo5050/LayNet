@@ -4,6 +4,7 @@ import {
   ClipboardPaste,
   Copy,
   Gauge,
+  Globe2,
   Link2,
   Loader2,
   Pencil,
@@ -29,7 +30,9 @@ import {
   cardActivationShouldSwitch,
   formatConnectionDuration,
 } from "../lib/outboundSwitchGuard";
-import { writeClipboardText } from "../lib/tauriBridge";
+import { getVpn365Endpoint, writeClipboardText } from "../lib/tauriBridge";
+import { VPN365 } from "../lib/vpn365";
+import { PrivacyDialog } from "./PrivacyDialog";
 import { getNodeDisplayMap, resolveNodeDisplayName } from "../lib/uriParser";
 import { useAppStore } from "../store/useAppStore";
 import type { Hy2BbrProfile, ProxyNode } from "../types/proxy";
@@ -97,7 +100,7 @@ interface NodeCardProps {
   brutalUpMbps: number;
   hy2BbrProfile: Hy2BbrProfile;
   onSelect: (id: string) => void;
-  onTestDelay: (id: string) => void;
+  onTestDelay?: (id: string) => void;
   onEdit: (node: ProxyNode) => void;
   onCopyUri: (rawUri: string) => void;
   onRemove: (id: string) => void;
@@ -229,7 +232,7 @@ const NodeCard = memo(function NodeCard({
       </div>
 
       <div className="flex shrink-0 items-center gap-0.5">
-        <button
+        {onTestDelay && <button
           type="button"
           onClick={(e) => {
             e.stopPropagation();
@@ -242,7 +245,7 @@ const NodeCard = memo(function NodeCard({
           className="rounded-full px-1.5 py-1 transition hover:bg-black/[0.05] dark:hover:bg-white/[0.07] cursor-pointer"
         >
           {latencyPill}
-        </button>
+        </button>}
 
         <button
           type="button"
@@ -295,6 +298,20 @@ const NodeCard = memo(function NodeCard({
 
 export function NodesView() {
   const nodes = useAppStore((s) => s.nodes);
+  const [showPrivacy, setShowPrivacy] = useState(false);
+  const windowVisible = useAppStore((s) => s.windowVisible);
+  const [vpnPort, setVpnPort] = useState<number | null | undefined>(undefined);
+  useEffect(() => {
+    if (!windowVisible) return;
+    let disposed = false;
+    const refresh = async () => {
+      const endpoint = await getVpn365Endpoint().catch(() => null);
+      if (!disposed) setVpnPort(endpoint?.port ?? null);
+    };
+    void refresh();
+    const timer = window.setInterval(refresh, 5000);
+    return () => { disposed = true; window.clearInterval(timer); };
+  }, [windowVisible]);
   const subscriptions = useAppStore((s) => s.subscriptions);
   const selectedOutbound = useAppStore((s) =>
     s.outboundUnconfirmed ? null : s.selectedOutbound,
@@ -545,7 +562,7 @@ export function NodesView() {
 
           <button
             type="button"
-            disabled={batchTesting || nodes.length === 0}
+            disabled={batchTesting || nodes.length === 0 || lockedOutboundId === VPN365}
             onClick={() => void testAllNodesDelay()}
             className="lg-pill flex h-8.5 items-center gap-1.5 rounded-full px-3 text-xs font-semibold text-emerald-600 disabled:opacity-45 dark:text-emerald-400 cursor-pointer"
           >
@@ -704,52 +721,63 @@ export function NodesView() {
           </p>
         )}
 
-        {/* 自动选择置顶卡 */}
-        <div
-          onClick={() => void requestOutboundSwitch("auto")}
-          role="button"
-          tabIndex={0}
-          onKeyDown={(e) => {
-            if (!cardActivationShouldSwitch(e.target, e.currentTarget)) return;
-            if (e.key === "Enter" || e.key === " ") {
-              e.preventDefault();
-              void requestOutboundSwitch("auto");
-            }
-          }}
-          className={`lg-card-interactive flex items-center justify-between rounded-[22px] px-4 py-2.5 cursor-pointer ${
-            selectedOutbound === "auto"
-              ? "!border-[#3291ff] ring-1 ring-[#3291ff]/45"
-              : ""
-          }`}
-        >
-          <div className="flex items-center gap-3">
-            <div
-              className={`flex h-8.5 w-8.5 items-center justify-center rounded-full ${
-                selectedOutbound === "auto"
-                  ? "lg-pill-brand"
-                  : "lg-stage text-slate-500 dark:text-slate-400"
-              }`}
-            >
-              <Sparkles className="h-4 w-4" />
-            </div>
-            <div>
-              <div className="text-xs font-bold text-slate-900 dark:text-white">
-                自动选择
-              </div>
-              <div className="text-[11px] text-slate-400">
-                {autoWinnerDisplay
-                  ? `当前命中 · ${autoWinnerDisplay}`
-                  : "自动择优最低延迟可用节点"}
-              </div>
-            </div>
-          </div>
-
-          {selectedOutbound === "auto" && (
-            <span className="lg-pill-brand flex h-5.5 w-5.5 items-center justify-center rounded-full">
-              <Check className="h-3 w-3" strokeWidth={2.5} />
-            </span>
-          )}
+        {/* 内置选项独立于订阅节点，避免被批量测速、排序或清空。 */}
+        <div className="grid grid-cols-2 gap-2">
+          {[
+            {
+              id: "auto", label: "自动选择", Icon: Sparkles,
+              detail: autoWinnerDisplay ? `当前命中 · ${autoWinnerDisplay}` : "自动择优最低延迟可用节点",
+              title: "从已导入的节点中自动选择",
+            },
+            {
+              id: VPN365, label: "365VPN", Icon: Globe2,
+              detail: vpnPort ? `严格隐私 · 本地端口 ${vpnPort}`
+                : vpnPort === null ? "严格隐私 · 等待本地代理" : "严格隐私 · 检测中…",
+              title: "自动开启 LayTun、严格隐私、出口锁定和断网保护。365VPN 请选择全局线路并关闭其 TUN。",
+            },
+          ].map(({ id, label, Icon, detail, title }) => {
+            const selected = selectedOutbound === id;
+            return (
+              <button
+                key={id}
+                type="button"
+                aria-pressed={selected}
+                onClick={() => void requestOutboundSwitch(id)}
+                title={title}
+                className={`lg-card-interactive flex min-w-0 cursor-pointer items-center gap-3 rounded-[22px] px-4 py-2.5 text-left ${
+                  selected ? "!border-[#3291ff] ring-1 ring-[#3291ff]/45" : ""
+                }`}
+              >
+                <span className={`flex h-8.5 w-8.5 shrink-0 items-center justify-center rounded-full ${
+                  selected ? "lg-pill-brand" : "lg-stage text-slate-500 dark:text-slate-400"
+                }`}>
+                  <Icon className="h-4 w-4" />
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="flex items-center gap-1.5 text-xs font-bold text-slate-900 dark:text-white">
+                    {label}
+                    {exitLock && lockedOutboundId === id && (
+                      <span className="rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-600 dark:text-amber-300">锁定</span>
+                    )}
+                  </span>
+                  <span className="block truncate text-[11px] text-slate-400">{detail}</span>
+                </span>
+                {selected && (
+                  <span className="lg-pill-brand flex h-5.5 w-5.5 shrink-0 items-center justify-center rounded-full">
+                    <Check className="h-3 w-3" strokeWidth={2.5} />
+                  </span>
+                )}
+              </button>
+            );
+          })}
         </div>
+        {selectedOutbound === VPN365 && (
+          <div className="flex items-center justify-between gap-3 px-2 text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+            <span>仅严格隐私例外直连，其余公网流量走 365VPN。请使用全局线路并关闭 365VPN 的 TUN。</span>
+            <button type="button" onClick={() => setShowPrivacy(true)}
+              className="shrink-0 cursor-pointer font-semibold text-blue-600 dark:text-blue-400">编辑直连例外</button>
+          </div>
+        )}
 
         {nodes.length === 0 ? (
           <div className="lg-card flex h-60 flex-col items-center justify-center rounded-[26px] text-center">
@@ -757,7 +785,7 @@ export function NodesView() {
               <ClipboardPaste className="h-5 w-5" />
             </div>
             <p className="mt-3 text-xs font-semibold text-slate-700 dark:text-slate-200">
-              暂无节点
+              暂无导入节点
             </p>
             <p className="mt-1 text-[11px] text-slate-400">
               复制分享链接或订阅后点击左上角「剪贴板导入」
@@ -783,7 +811,7 @@ export function NodesView() {
                 brutalUpMbps={brutalUpMbps}
                 hy2BbrProfile={hy2BbrProfile}
                 onSelect={handleSelectNode}
-                onTestDelay={handleTestDelay}
+                onTestDelay={lockedOutboundId === VPN365 ? undefined : handleTestDelay}
                 onEdit={openEditModal}
                 onCopyUri={handleCopyUri}
                 onRemove={handleRemoveNode}
@@ -793,6 +821,7 @@ export function NodesView() {
         )}
       </div>
 
+      {showPrivacy && <PrivacyDialog onClose={() => setShowPrivacy(false)} />}
       {/* 手动粘贴弹窗 */}
       {showManualModal && (
         <div
@@ -1007,7 +1036,9 @@ export function NodesView() {
               </div>
 
               <p className="text-[11px] leading-relaxed text-slate-400">
-                切换出站会立即重置现有代理长连接，直连流量不受影响。
+                {pendingOutboundSwitch.targetSelection === VPN365 || lockedOutboundId === VPN365
+                  ? "将开启 LayTun、严格隐私、出口锁定和断网保护，关闭指向 365VPN 的系统代理。现有连接会中断。"
+                  : "切换出站会立即重置现有代理长连接，直连流量不受影响。"}
               </p>
             </div>
 

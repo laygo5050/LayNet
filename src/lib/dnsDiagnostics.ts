@@ -517,14 +517,15 @@ export function describeDnsPolicy(input: {
     },
   ];
 
-  // 仅在 TUN 模式真正启用时才展示 TUN AAAA 空响应分支
+  // 仅在 TUN 模式真正启用时才展示 TUN AAAA / HTTPS / SVCB 空响应分支
   if (active.tunMode) {
     branches.push({
       id: "tun-aaaa",
-      title: "TUN 公网 AAAA 处理",
+      title: "TUN 公网 AAAA / HTTPS / SVCB 处理",
       resolver: "predefined NOERROR (空记录)",
       condition: "仅 TUN 模式生效",
-      scope: "在私有域名之后对公网 AAAA 返回空 NOERROR，不是 FakeIP 占位",
+      scope:
+        "在私有域名之后对公网 AAAA 与 HTTPS/SVCB 返回空 NOERROR，阻断双栈泄露与 TLS ECH 绕过 SNI 嗅探",
     });
   }
 
@@ -595,7 +596,7 @@ export function describeDnsPolicy(input: {
     coverageScope,
     summary,
     branches: active.strictPrivacy ? [
-      { id: "privacy", title: "严格隐私", resolver: "FakeIP", condition: "公网 A 默认返回占位地址，其他公网查询经代理 DoH 或按规则拦截", scope: unknownPublicA },
+      { id: "privacy", title: "严格隐私", resolver: "FakeIP + ECH 阻断", condition: "公网 A 默认返回占位地址，AAAA/HTTPS/SVCB 返回空 NOERROR 防 ECH 绕过嗅探，其余查询经代理 DoH", scope: unknownPublicA },
       { id: "exceptions", title: "直连例外", resolver: "dns-direct", condition: "命中直连例外后按需解析，Claude 优先代理", scope: forceDirectDomainDns },
       { id: "private", title: "局域网后缀", resolver: "dns-local", condition: "仅放行私网地址", scope: privateDomainDns },
     ] : branches,

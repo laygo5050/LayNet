@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { Resolver } from "node:dns/promises";
+import dgram from "node:dgram";
 import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
@@ -12,6 +13,7 @@ import tls from "node:tls";
 import { buildSingBoxConfig } from "../lib/configBuilder";
 import { CLAUDE_INGRESS, EASYCONNECT_HOST, parsePrivacyExceptions, privacyAppPatterns, readPrivacySettings } from "../lib/strictPrivacy";
 import { parseSingleShareUri } from "../lib/uriParser";
+import { VPN365 } from "../lib/vpn365";
 
 const core = path.resolve("src-tauri/binaries/laynet-core-x86_64-pc-windows-msvc.exe");
 const artifactHosts = [
@@ -50,7 +52,10 @@ test("exception parsing rejects broad syntax and overlapping Claude entries, str
   assert.equal(parsePrivacyExceptions("https://download.example.cn/tool.exe").text, "download.example.cn");
   assert.equal(parsed.text, "pay.example.cn\n*.oa.example.cn\n192.0.2.1/32\nmyapp.exe");
   for (const invalid of ["*.com", "*", "keyword:all", "0.0.0.0/0", "192.0.2.7/24", "a..test", "999.2.3.4",
-    "www.claude.app", "Claude.exe", "api.anthropic.com", "*.claudemcpcontent.com", "160.79.104.4", "153.61.0.0/16"]) {
+    "www.claude.app", "Claude.exe", "api.anthropic.com", "*.claudemcpcontent.com", "160.79.104.4", "153.61.0.0/16",
+    "statsig.com", "api.statsigapi.net", "prodregistryv2.org", "js.stripe.com", "m.stripe.network",
+    "cdn.siftscience.com", "api-iam.intercom.io", "api.segment.io", "accounts.google.com",
+    "chrome.exe", "msedge.exe", "node.exe", "Code.exe", "Cursor.exe", "powershell.exe", "curl.exe"]) {
     assert.equal(parsePrivacyExceptions(invalid).errors.length, 1, invalid);
   }
 });
@@ -83,7 +88,9 @@ test("Claude assets override direct apps without changing other sites or ordinar
 
 test("upgrade removes only obsolete exact exceptions, preserving wildcard and app preferences", () => {
   const migrated = readPrivacySettings({
-    enabled: true, apps: ["weixin", "vmware"], exceptions: "office.example\nfonts.gstatic.com\n*.gstatic.com\nunpkg.com",
+    enabled: true,
+    apps: ["weixin", "vmware"],
+    exceptions: "office.example\nfonts.gstatic.com\n*.gstatic.com\nunpkg.com\nstripe.com\nchrome.exe\nnode.exe",
   });
   assert.deepEqual(migrated, { enabled: true, apps: ["weixin", "vmware"], exceptions: "office.example\n*.gstatic.com" });
   assert.doesNotThrow(() => buildSingBoxConfig({ ...strict, privacy: migrated }));
@@ -132,6 +139,10 @@ test("strict configuration has no automatic direct fallback, protects Claude bef
       assert.equal(dns.final, "dns-remote");
       assert.ok(dns.rules.some((r) => r.server === "dns-fakeip"));
       assert.ok(dns.rules.some((r) => r.action === "predefined" && String(r.query_type) === "AAAA"));
+      assert.ok(dns.rules.some((r) => r.action === "predefined" && String(r.query_type) === "HTTPS,SVCB"));
+      for (const riskDomain of ["statsig.com", "prodregistryv2.org", "stripe.com", "sift.com", "intercom.io", "segment.io"]) {
+        assert.ok(before.some((r) => r.outbound === "proxy" && JSON.stringify(r).includes(riskDomain)), riskDomain);
+      }
       assert.doesNotMatch(JSON.stringify([rules, dns.rules]), /unsafe\.example|chrome|clash_mode|geoip-cn|geosite-cn|bittorrent|cn-probe/);
       if (fs.existsSync(core)) {
         fs.writeFileSync(file, JSON.stringify(cfg));
@@ -175,7 +186,14 @@ test("core allows only identified Windows processes and keeps protected hosts on
   skip: process.platform !== "win32" || !fs.existsSync(core),
 }, () => checkCoreRoutes(true));
 
-async function checkCoreRoutes(byProcess: boolean) {
+test("365VPN HTTP upstream respects strict exceptions and fails closed when its listener stops", {
+  skip: !fs.existsSync(core),
+}, () => checkCoreRoutes(false, true));
+test("365VPN strict process exceptions never override protected hosts", {
+  skip: process.platform !== "win32" || !fs.existsSync(core),
+}, () => checkCoreRoutes(true, true));
+
+async function checkCoreRoutes(byProcess: boolean, vpn365 = false) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "laynet-strict-loop-"));
   const file = path.join(dir, "test.json");
   const reserve = net.createServer();
@@ -188,9 +206,36 @@ async function checkCoreRoutes(byProcess: boolean) {
   const [mixedPort, proxyPort, targetPort] = await Promise.all([listen(reserve), listen(proxy), listen(direct)]);
   await new Promise<void>((done) => reserve.close(() => done()));
   const privacy = byProcess
-    ? { ...strict.privacy, apps: [], exceptions: path.basename(process.execPath) }
+    ? { ...strict.privacy, apps: [], exceptions: "AllowedTestClient.exe" }
     : { ...strict.privacy, exceptions: strict.privacy.exceptions + "\n*.gstatic.com" };
-  const cfg = buildSingBoxConfig({ ...strict, privacy, mixedPort, adBlockEnabled: false });
+  const cfg = buildSingBoxConfig({
+    ...strict, privacy, mixedPort, adBlockEnabled: false,
+    ...(vpn365 ? {
+      nodes: [], selectedOutbound: VPN365,
+      vpn365: { port: proxyPort, processPath: "C:\\Program Files\\365VPN\\365VPN.exe" },
+    } : {}),
+  });
+  if (byProcess) {
+    // 生产规则禁止 node.exe 加入例外；测试内核进程匹配能力时仅将临时配置中的占位进程正则替换为当前测试进程名。
+    const runnerEscaped = path.basename(process.execPath).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const replaceProc = (obj: unknown) => {
+      if (!obj || typeof obj !== "object") return;
+      if (Array.isArray(obj)) {
+        obj.forEach(replaceProc);
+        return;
+      }
+      const rec = obj as Record<string, unknown>;
+      if (Array.isArray(rec.process_path_regex)) {
+        rec.process_path_regex = rec.process_path_regex.map((p) =>
+          typeof p === "string" && p.toLowerCase().includes("allowedtestclient")
+            ? `(?i)(^|[\\\\/])${runnerEscaped}$`
+            : p,
+        );
+      }
+      Object.values(rec).forEach(replaceProc);
+    };
+    replaceProc(cfg.route);
+  }
   cfg.inbounds = [
     (cfg.inbounds as unknown[])[0],
     { type: "direct", tag: "dns-test", network: "udp", listen: "127.0.0.1", listen_port: mixedPort },
@@ -211,7 +256,9 @@ async function checkCoreRoutes(byProcess: boolean) {
   }
   // 这些主机名仅用于匹配：两个出站和所有解析结果均留在本机回环。
   cfg.outbounds = [
-    { type: "http", tag: "proxy", server: "127.0.0.1", server_port: proxyPort },
+    ...(vpn365
+      ? (cfg.outbounds as {tag: string}[]).filter((o) => o.tag === "proxy" || o.tag === VPN365)
+      : [{ type: "http", tag: "proxy", server: "127.0.0.1", server_port: proxyPort }]),
     byProcess ? { type: "direct", tag: "direct" }
       : { type: "http", tag: "direct", server: "127.0.0.1", server_port: targetPort },
   ];
@@ -280,12 +327,23 @@ async function checkCoreRoutes(byProcess: boolean) {
       assert.match((await resolver.resolve4(name))[0]!, /^198\.19\./, name);
     }
     await assert.rejects(resolver.resolve6(EASYCONNECT_HOST), { code: "ENODATA" });
+    // 验证 HTTPS (Type 65) 与 SVCB (Type 64) 真实返回 NOERROR 且 Answer 计数为 0，杜绝 ECH 与 ipv4hint 泄漏。
+    for (const qtype of [65, 64]) {
+      const ancount = await queryDnsAnswerCount(mixedPort, "claude.ai", qtype);
+      assert.equal(ancount, 0, `expected empty NOERROR for DNS qtype ${qtype}`);
+    }
     if (!byProcess) {
       // 模拟 NAT 仅交给宿主机 IP 的情形。相同目标 IP，只有受保护的 SNI 改走代理。
       for (const name of ["fonts.gstatic.com", "code.jquery.com", "images.gstatic.com"]) {
         assert.equal(await tunnel("192.0.2.42", await clientHello(name)),
           name === "images.gstatic.com" ? "direct" : "proxy", name);
       }
+    }
+    if (vpn365) {
+      proxy.close();
+      await assert.rejects(tunnel("protected.example.test"));
+      if (byProcess && !canIdentify) await assert.rejects(tunnel("allowed.example.test"));
+      else assert.equal(await tunnel("allowed.example.test"), "direct");
     }
   } finally {
     if (child.exitCode === null) {
@@ -297,4 +355,38 @@ async function checkCoreRoutes(byProcess: boolean) {
     proxy.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
+}
+
+function queryDnsAnswerCount(port: number, domain: string, qtype: number): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const labels = domain.split(".").map((label) => {
+      const bytes = Buffer.from(label, "ascii");
+      return Buffer.concat([Buffer.from([bytes.length]), bytes]);
+    });
+    const header = Buffer.from([0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    const tail = Buffer.from([(qtype >> 8) & 0xff, qtype & 0xff, 0x00, 0x01]);
+    const packet = Buffer.concat([header, ...labels, Buffer.from([0x00]), tail]);
+    const sock = dgram.createSocket("udp4");
+    const timer = setTimeout(() => {
+      sock.close();
+      reject(new Error(`DNS qtype ${qtype} timeout`));
+    }, 1500);
+    sock.once("message", (msg) => {
+      clearTimeout(timer);
+      sock.close();
+      if (msg.length < 12) {
+        reject(new Error("short DNS response"));
+        return;
+      }
+      const rcode = msg[3]! & 0x0f;
+      assert.equal(rcode, 0, `expected NOERROR rcode 0 for qtype ${qtype}, got ${rcode}`);
+      resolve(msg.readUInt16BE(6));
+    });
+    sock.once("error", (err) => {
+      clearTimeout(timer);
+      sock.close();
+      reject(err);
+    });
+    sock.send(packet, port, "127.0.0.1");
+  });
 }

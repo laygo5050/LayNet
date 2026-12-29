@@ -2392,6 +2392,11 @@ fn collect_proxy_windows() -> DiagnosticGroupEnvelope {
 
 #[cfg(windows)]
 fn query_tcp_listeners_v4() -> Result<Vec<RawListenerRow>, DiagnosticReasonCode> {
+    query_tcp_listeners_on(&TARGET_PORTS)
+}
+
+#[cfg(windows)]
+pub(crate) fn query_tcp_listeners_on(ports: &[u16]) -> Result<Vec<RawListenerRow>, DiagnosticReasonCode> {
     use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         GetExtendedTcpTable, MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
@@ -2429,7 +2434,7 @@ fn query_tcp_listeners_v4() -> Result<Vec<RawListenerRow>, DiagnosticReasonCode>
         let mut out = Vec::new();
         for r in rows {
             let port = port_from_win32_dword(r.dwLocalPort);
-            if TARGET_PORTS.contains(&port) {
+            if ports.contains(&port) {
                 let ip = Ipv4Addr::from(r.dwLocalAddr.to_ne_bytes());
                 out.push(RawListenerRow {
                     addr: IpAddr::V4(ip),

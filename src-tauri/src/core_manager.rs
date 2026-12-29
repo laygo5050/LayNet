@@ -80,6 +80,8 @@ pub struct CoreApplyRequest {
     pub active_node: Option<String>,
     #[serde(default)]
     pub selected_outbound_tag: Option<String>,
+    #[serde(default)]
+    pub vpn365_port: Option<u16>,
     pub allow_rollback: bool,
     /// 断网保护偏好。缺省关闭，关闭时不武装、不解除。
     #[serde(default)]
@@ -166,6 +168,7 @@ struct CommittedSession {
     routing_mode: String,
     active_node: Option<String>,
     selected_outbound_tag: Option<String>,
+    vpn365_port: Option<u16>,
     leak_guard: bool,
     exit_lock: bool,
     strict_privacy: bool,
@@ -842,7 +845,7 @@ unsafe extern "system" {
 
 #[cfg(windows)]
 #[cfg_attr(test, allow(dead_code))]
-fn query_process_image_path(handle: HANDLE) -> Option<String> {
+pub(crate) fn query_process_image_path(handle: HANDLE) -> Option<String> {
     let mut buf = vec![0u16; 1024];
     let mut len = buf.len() as u32;
     let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) };
@@ -1501,6 +1504,7 @@ pub fn headless_reconnect_request(config_json: String, snap: &TraySyncPayload) -
         routing_mode: snap.routing_mode.clone(),
         active_node: snap.active_node.clone(),
         selected_outbound_tag: snap.selected_outbound_tag.clone(),
+        vpn365_port: None,
         allow_rollback: false,
         leak_guard: snap.leak_guard,
         exit_lock: snap.exit_lock,
@@ -1853,6 +1857,12 @@ impl CoreManager {
             .unwrap_or_default()
     }
 
+    pub fn active_vpn365_port(&self) -> Option<u16> {
+        let guard = self.session.lock().ok()?;
+        guard.active.as_ref()?;
+        guard.last_committed.as_ref()?.vpn365_port
+    }
+
     /// 当前已提交内核的控制端口和 secret。不读磁盘缓存，避免策略标记未放开时托盘无法切模式。
     pub fn current_clash_probe(&self) -> Option<ProbeEndpoints> {
         self.session
@@ -2096,11 +2106,19 @@ impl CoreManager {
     /// 进程刚启动、或文件仍是升级前的无标记缓存时，托盘重连不能使用它。
     pub fn read_saved_config(app: &AppHandle) -> Option<String> {
         let core = app.state::<CoreManager>();
+        // 365VPN 每次连接都要重新核实端口，唤起前端重建配置，不能复用历史监听地址。
+        if core.get_snapshot().selected_outbound_tag.as_deref() == Some("365vpn") {
+            return None;
+        }
         if !core.cached_config_ready.load(Ordering::SeqCst) {
             return None;
         }
         let runtime_dir = Self::prepare_runtime_dir(app).ok()?;
-        saved_config_if_current(&runtime_dir)
+        let config = saved_config_if_current(&runtime_dir)?;
+        if crate::leak_guard::selector_contains_tag(&config, "365vpn") {
+            return None;
+        }
+        Some(config)
     }
 
     /// 前端确认证书指纹筛选后调用。
@@ -2359,6 +2377,17 @@ impl CoreManager {
         req: CoreApplyRequest,
         extra_stdio: Option<StdioCallback>,
     ) -> CoreApplyResult {
+        if (req.selected_outbound_tag.as_deref() == Some("365vpn")
+            || req.vpn365_port.is_some()
+            || crate::leak_guard::selector_contains_tag(&req.config_json, "365vpn"))
+            && (!req.strict_privacy || req.vpn365_port.is_none()
+                || req.selected_outbound_tag.as_deref() != Some("365vpn"))
+        {
+            return CoreApplyResult::precheck_failed(
+                "365VPN 需要已核实的本地端口和严格隐私模式".to_string(),
+                self.is_running(),
+            );
+        }
         if req.strict_privacy
             && (!req.tun_mode || req.sys_proxy || !req.leak_guard || !req.exit_lock
                 || req.routing_mode != "global")
@@ -2645,6 +2674,7 @@ impl CoreManager {
             routing_mode: normalized_mode,
             active_node: req.active_node.clone(),
             selected_outbound_tag: target_outbound.or_else(|| req.selected_outbound_tag.clone()),
+            vpn365_port: req.vpn365_port,
             leak_guard: req.leak_guard,
             exit_lock: req.exit_lock,
             strict_privacy: req.strict_privacy,
@@ -2722,6 +2752,16 @@ impl CoreManager {
             .mixed_addr
             .map(|addr| addr.port())
             .unwrap_or(DEFAULT_MIXED_PORT);
+        #[cfg(windows)]
+        if committed.selected_outbound_tag.as_deref() == Some("365vpn") {
+            let endpoint = crate::vpn365::get_vpn365_endpoint()
+                .filter(|ep| Some(ep.port) == committed.vpn365_port)
+                .ok_or_else(|| ("proxy".to_string(), "365VPN 本地代理已断开或端口变化".to_string()))?;
+            if committed.tun_mode {
+                crate::proxy::detach_vpn365_system_proxy(endpoint.port)
+                    .map_err(|error| ("proxy".to_string(), error))?;
+            }
+        }
         if committed.sys_proxy {
             if let Err(error) = driver.apply_proxy(true, port) {
                 driver.release_proxy_if_owned(port);
@@ -2985,6 +3025,7 @@ impl CoreManager {
                 routing_mode: guard.snapshot.routing_mode.clone(),
                 active_node: guard.snapshot.active_node.clone(),
                 selected_outbound_tag: guard.snapshot.selected_outbound_tag.clone(),
+                vpn365_port: None,
                 leak_guard: guard.snapshot.leak_guard,
                 exit_lock: guard.snapshot.exit_lock,
                 strict_privacy: guard.snapshot.strict_privacy,
@@ -3604,6 +3645,7 @@ mod tests {
             routing_mode: "rule".to_string(),
             active_node: Some(tag.to_string()),
             selected_outbound_tag: None,
+            vpn365_port: None,
             allow_rollback,
             leak_guard: false,
             exit_lock: false,
@@ -4436,6 +4478,7 @@ mod tests {
                 routing_mode: "global".to_string(),
                 active_node: Some("Node 1".to_string()),
                 selected_outbound_tag: Some("node-1".to_string()),
+                vpn365_port: None,
                 allow_rollback: false,
                 leak_guard: false,
                 exit_lock: false,
@@ -4480,6 +4523,7 @@ mod tests {
                 routing_mode: "rule".to_string(),
                 active_node: Some("Node 2".to_string()),
                 selected_outbound_tag: Some("node-2".to_string()),
+                vpn365_port: None,
                 allow_rollback: true,
                 leak_guard: false,
                 exit_lock: false,
@@ -4532,6 +4576,12 @@ mod tests {
         req.routing_mode = "global".to_string();
         assert_eq!(apply(&mgr, &dir, &drv, req.clone()).status, "applied");
         for invalid in [
+            CoreApplyRequest {
+                selected_outbound_tag: Some("365vpn".to_string()),
+                strict_privacy: false,
+                vpn365_port: Some(57777),
+                ..req.clone()
+            },
             CoreApplyRequest { leak_guard: false, ..req.clone() },
             CoreApplyRequest { tun_mode: false, ..req.clone() },
             CoreApplyRequest { sys_proxy: true, ..req.clone() },

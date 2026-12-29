@@ -5,6 +5,7 @@ mod privilege;
 mod proxy;
 mod system_diagnostics;
 mod tray;
+mod vpn365;
 
 use std::fs;
 #[cfg(windows)]
@@ -110,6 +111,7 @@ pub struct LaunchFlags {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LaunchContext {
+    pub vpn365_port: Option<u16>,
     pub silent: bool,
     pub relaunch_tun: bool,
     pub is_admin: bool,
@@ -151,6 +153,7 @@ fn get_launch_context(
     let snap = core.consume_launch_context();
 
     LaunchContext {
+        vpn365_port: core.active_vpn365_port(),
         silent,
         relaunch_tun,
         is_admin: is_admin(),
@@ -684,6 +687,7 @@ pub fn run() {
             set_autostart_enabled,
             set_sys_proxy,
             get_sys_proxy_state,
+            vpn365::get_vpn365_endpoint,
             check_admin_privilege,
             elevate_for_tun,
             sync_tray_state,

@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import type { Vpn365Endpoint } from "./vpn365";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { isEnabled as isAutostartEnabled } from "@tauri-apps/plugin-autostart";
 import {
@@ -19,6 +20,11 @@ import type {
 
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+export async function getVpn365Endpoint(): Promise<Vpn365Endpoint | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<Vpn365Endpoint | null>("get_vpn365_endpoint");
 }
 
 export async function getLaunchContext(): Promise<LaunchContext> {

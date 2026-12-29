@@ -15,9 +15,42 @@ export const CLAUDE_PROCESSES = [
 // 只使用服务入口段。https://platform.claude.com/docs/en/api/ip-addresses
 export const CLAUDE_INGRESS = ["160.79.104.0/23", "153.61.224.0/22", "2607:6bc0::/48"];
 export const PROTECTED_DOMAINS = [
-  ...CLAUDE_DOMAINS, "hcaptcha.com", "challenges.cloudflare.com",
+  ...CLAUDE_DOMAINS,
+  // 人机校验、SSO 与 OAuth 登录鉴权
+  "hcaptcha.com", "challenges.cloudflare.com", "cloudflareinsights.com", "recaptcha.net",
+  "arkoselabs.com", "funcaptcha.com", "accounts.google.com", "workos.com", "authkit.app",
+  // 地区特性开关与灰名单下发 (Statsig)
+  "statsig.com", "statsigapi.net", "featuregates.org",
+  "prodregistryv2.org", "beyondwickedmapping.org",
+  // 支付反欺诈设备指纹与账号风控 (Stripe Radar / Sift)
+  "stripe.com", "stripe.network", "stripecdn.com",
+  "sift.com", "siftscience.com",
+  // 客服会话、前端埋点与全区异常遥测（携带 IP / 时区上报）
+  "intercom.io", "intercomcdn.com", "intercomassets.com",
+  "segment.io", "segment.com", "sentry.io", "datadoghq.com", "datadoghq.eu",
+  // 官方文档与 Artifacts 公共库依赖
   "claude.googleapis.com", "storage.googleapis.com", "registry.npmjs.org",
   "github.com", "raw.githubusercontent.com", "cdnjs.cloudflare.com", "cdn.jsdelivr.net",
+];
+
+/**
+ * 严禁加入严格隐私模式「直连例外」的高危通用宿主进程：
+ * 浏览器、WebView、JS/Python 运行时、AI IDE 与终端网络工具均可直接承载 claude.ai 网页或 Claude Code CLI / MCP，
+ * 一旦放行直连会导致未命中精确域名规则的流量或子进程直接暴露本机真实公网 IP。
+ */
+export const HIGH_RISK_DIRECT_PROCESSES = [
+  // 浏览器与 WebView 宿主
+  "chrome.exe", "msedge.exe", "msedgewebview2.exe", "firefox.exe", "brave.exe",
+  "opera.exe", "vivaldi.exe", "arc.exe", "chromium.exe", "waterfox.exe",
+  "librewolf.exe", "tor.exe", "qqbrowser.exe", "360chrome.exe", "360se.exe",
+  "sogouexplorer.exe", "2345explorer.exe", "maxthon.exe", "liebao.exe", "ucbrowser.exe",
+  // 脚本运行时与编码代理 / IDE 宿主（承载 npm/bun 版 Claude Code CLI 与 MCP Server）
+  "node.exe", "bun.exe", "deno.exe", "python.exe", "python3.exe", "pythonw.exe", "uv.exe",
+  "code.exe", "code - insiders.exe", "cursor.exe", "cursor-agent.exe",
+  "windsurf.exe", "antigravity.exe", "zed.exe", "trae.exe",
+  // 终端与命令行网络工具
+  "powershell.exe", "pwsh.exe", "cmd.exe", "wt.exe", "wsl.exe",
+  "bash.exe", "sh.exe", "curl.exe", "ssh.exe", "git.exe",
 ];
 
 // Claude Artifacts 的其余公共字体和库。仅保护明确列出的主机，不扩大到整个 CDN。
@@ -64,15 +97,27 @@ export interface PrivacySettings {
   exceptions: string;
 }
 
+function shouldDropObsoleteExceptionLine(rawLine: string): boolean {
+  const trimmed = rawLine.trim();
+  if (!trimmed || trimmed.startsWith("#")) return false;
+  const lower = trimmed.toLowerCase();
+  if (CLAUDE_ASSET_HOSTS.includes(lower)) return true;
+  if (HIGH_RISK_DIRECT_PROCESSES.some((p) => p.toLowerCase() === lower)) return true;
+  const checked = parsePrivacyExceptions(trimmed);
+  return checked.errors.some(
+    (err) => err.includes("与 Claude 保护域名冲突") || err.includes("高危通用宿主进程"),
+  );
+}
+
 export function readPrivacySettings(raw?: unknown): PrivacySettings {
   const value = raw && typeof raw === "object" ? raw as Partial<PrivacySettings> : null;
   const apps = PRIVACY_APPS.map(({ id }) => id);
   return {
     enabled: value?.enabled === true,
     apps: value ? apps.filter((id) => Array.isArray(value.apps) && value.apps.includes(id)) : apps,
-    // 旧版本可保存这些精确主机。升级时仅剔除冲突项，避免拒绝启动整份配置。
+    // 旧版本可保存这些主机或高危宿主进程。升级时仅剔除新增保护冲突项，避免拒绝启动整份配置。
     exceptions: typeof value?.exceptions === "string"
-      ? value.exceptions.split(/\r?\n/).filter((host) => !CLAUDE_ASSET_HOSTS.includes(host.trim().toLowerCase())).join("\n")
+      ? value.exceptions.split(/\r?\n/).filter((line) => !shouldDropObsoleteExceptionLine(line)).join("\n")
       : "",
   };
 }
@@ -123,6 +168,10 @@ export function parsePrivacyExceptions(text: string): PrivacyExceptions {
       }
       if (CLAUDE_PROCESSES.some((p) => p.toLowerCase() === name)) {
         fail("是 Claude 进程，不能直连");
+        continue;
+      }
+      if (HIGH_RISK_DIRECT_PROCESSES.some((p) => p.toLowerCase() === name)) {
+        fail("是浏览器/终端/脚本等高危通用宿主进程，不能直连");
         continue;
       }
       if (!lines.has(name)) processes.push(name);
